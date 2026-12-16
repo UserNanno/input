@@ -1,0 +1,1713 @@
+================================================================================
+ARCHIVO: pyproject.toml
+================================================================================
+
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+
+[project]
+name = "centra"
+version = "0.1.0"
+description = "Plataforma de Automatizacion y procesamiento de informacion para Centralizado BCP"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "PyYAML>=6.0.1,<7",
+    "requests>=2.34.2,<3",
+]
+
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=20,<27"]
+persistence = ["pyarrow>=20,<27", "duckdb>=1.4,<2"]
+
+dev = [
+    "pytest>=8.0,<9.0",
+    "pytest-cov>=5.0,<7.0",
+    "ruff>=0.9,<1.0",
+    "mypy>=1.13,<2.0",
+    "types-PyYAML>=6.0.12,<7.0",
+]
+
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["centra*"]
+namespaces = false
+
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--cov=centra",
+    "--cov-report=term-missing",
+]
+filterwarnings = ["error"]
+
+
+[tool.coverage.run]
+source = ["centra"]
+branch = true
+
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+fail_under = 100
+
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["src", "tests"]
+extend-exclude = ["venv", ".venv"]
+
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "UP",
+]
+
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+strict = true
+show_error_codes = true
+warn_unused_configs = true
+exclude = ["venv/", ".venv/"]
+
+
+================================================================================
+ARCHIVO: README.md
+================================================================================
+
+# CENTRA
+
+Plataforma modular de automatización. Primera iniciativa: Actualización de información Centralizado.
+
+## Uso diario
+
+Desde la raíz, con Python 3.12 y el entorno virtual activo:
+
+```powershell
+python -m centra actualizar-centralizado --confirm-live
+```
+
+O abrir `actualizar.bat`. Utilizar `--completa` únicamente para refrescar todas las fuentes. La actualización inteligente reutiliza resultados vigentes; no se necesita RUN_ID.
+
+- Configuración global: `config/settings.yaml` (privada, no compartir).
+- SQL activo: `config/initiatives/actualizacion_centralizado/queries/`.
+- Plantillas iniciales: `config/initiatives/actualizacion_centralizado/templates/`.
+- Inputs vigentes en `CENTRA_WORKSPACE/inputs`: INF_PLANCHON.csv, INF_SCRM.csv, DIAS_NO_UTILES.csv, TIPO_CAMBIO_CENTRALIZADO.csv, EXCEPCIONES_OPERATIVAS.csv, EXCLUSIONES_SCRM.csv y EXPERTISE.csv.
+- Resultado de Centralizado: `CENTRA_WORKSPACE/outputs/HD_SOLICITUDES_CENTRALIZADO.csv` (128 columnas).
+
+Las consultas Databricks son de lectura; la transformación y publicación son locales. No borrar cache ni state para actualizar normalmente. No editar archivos de entrada durante una corrida. Cerrar el CSV final en Excel antes de publicar.
+
+## Calidad
+
+```powershell
+python -m ruff check src tests
+python -m mypy src tests
+python -m pytest
+python -m pip check
+```
+
+No se modifica la exigencia de cobertura del proyecto. Las pruebas de capacidad y los comandos retirados ya no forman parte de la suite. Ver `docs/architecture.md` para la arquitectura vigente.
+
+<!-- CHG102-dashboard -->
+## Segunda iniciativa: input del Dashboard Seguimiento Centralizado
+
+Ejecutar `python -m centra generar-input-dashboard` o elegir [2] en
+`actualizar.bat`. Consume el Parquet de la última publicación completa de
+Centralizado y produce `CENTRA_WORKSPACE/outputs/TP_RPT_SEGUIMIENTO_OPERATIVO.csv`
+(66 columnas). No consulta Databricks ni actualiza Centralizado.
+Cerrar el CSV del reporte en Excel antes de regenerarlo.
+
+
+================================================================================
+ARCHIVO: docs\ACTA_CIERRE_FASE_01_CENTRA.md
+================================================================================
+
+# CENTRA — Acta de cierre técnico de la Fase 01
+
+| Campo | Valor |
+|---|---|
+| Identificador | ACTA-AUD-006 / AUD-006-E05 |
+| Versión documental | 1.0 |
+| Versión del paquete | 0.1.0 |
+| Fecha | 11/12/2026 |
+| Fase | 01 — Fundación |
+| Estado | Propuesta de cierre técnico con observaciones, pendiente de aprobación del responsable del proyecto |
+| Uso productivo | No habilitado |
+
+## 1. Objeto y alcance
+
+Consolidar la auditoría, el saneamiento y la línea base definitiva de la fundación de CENTRA. CENTRA es una plataforma empresarial modular de automatización, procesamiento e integración de información, organizada como monolito modular con arquitectura hexagonal y empaquetado `src layout`.
+
+El alcance comprende los 18 componentes iniciales, su documentación, sus pruebas y los controles técnicos de configuración y observabilidad. No comprende conexiones reales con Databricks, extracción productiva, batches, persistencia Parquet, DuckDB, orquestación completa ni iniciativas de negocio.
+
+Los resultados consignados proceden de las ejecuciones locales comunicadas por el usuario y de sus confirmaciones de incorporación documental. No constituyen una inspección independiente del entorno corporativo ni una certificación de seguridad.
+
+## 2. Resultado de auditorías
+
+| Bloque | Resultado | Observación principal |
+|---|---|---|
+| AUD-001 — Inventario | Cerrado con observaciones | Git no disponible en la sesión; controles compensatorios locales. |
+| AUD-002 — Arquitectura e importaciones | Cerrado con observaciones | ADR-011 aprobado; coincidencia exacta con el hash de la referencia documental de aquel cambio no acreditada. |
+| AUD-003 — Calidad, pruebas y deuda técnica | Cerrado con observaciones | Consistencia temporal, diagnóstico y Quality Gate reforzados; cobertura no exhaustiva de comportamientos. |
+| AUD-004 — Seguridad, configuración y entorno | Cerrado con observaciones | Controles técnicos implementados; autorizaciones y riesgos residuales abiertos. |
+| AUD-005 — Actualización documental | Completado según confirmaciones de incorporación | README v1.1, arquitectura v1.2, plantilla YAML, documento maestro v1.1 y registro de cambios. |
+| AUD-006 — Cierre y línea base | E01–E04 ejecutados; E05 pendiente de aprobación | Cierre técnico propuesto, no conformidad corporativa. |
+
+## 3. Registro de saneamiento
+
+| Cambio | Resultado |
+|---|---|
+| CHG-001 | Regularización de la excepción CLI de diagnóstico mediante ADR-011. |
+| CHG-002 | Consistencia cronológica de Run ante retrocesos del reloj. |
+| CHG-003 | Tipo de excepción opcional en logging JSON, sin adjuntar automáticamente traceback ni detalle de excepción. |
+| CHG-004 | Quality Gate, cobertura de ramas, umbral del 100 % y advertencias como errores. |
+| CHG-005 | Validación de separación de la raíz operativa respecto del código protegido. |
+| CHG-006 | Lectura YAML limitada a 64 KiB, máximo de 16 niveles de colecciones y rechazo de alias. |
+| CHG-007 | Enmascaramiento preventivo de campos con patrones de credenciales reconocidos. |
+| CHG-008 | Rotación de logs por tamaño configurable; valores iniciales de 5 MiB y tres históricos. |
+| CHG-009 | Ampliación prevista de exclusiones de archivos sensibles; efectividad de `.gitignore` pendiente de acreditación. |
+| CHG-010 | README.md v1.1 incorporado. |
+| CHG-011 | docs/architecture.md v1.2 incorporado. |
+| CHG-012 | Plantilla YAML aceptada por el diagnóstico local. |
+| CHG-013 | Documento maestro v1.1 incorporado. |
+| CHG-014 | docs/changelog.md incorporado. |
+
+El registro detallado se conserva en `docs/changelog.md`. Las referencias de estado de los documentos respaldados corresponden al momento de su elaboración; esta acta documenta los resultados posteriores sin alterar la línea base.
+
+## 4. Resultado técnico definitivo
+
+| Indicador | Línea base inicial | Línea base definitiva |
+|---|---:|---:|
+| Componentes iniciales | 18 | 18 |
+| Archivos Python | 36 | 36 |
+| Pruebas unitarias | 277 | 333 |
+| Pruebas de integración | 64 | 64 |
+| Total de pruebas | 341 | 397 |
+| Sentencias cubiertas | 301/301 | 359/359 |
+| Ramas cubiertas | 68/68 | 98/98 |
+| Cobertura | 100 % | 100 % |
+| Archivos del inventario controlado | 41 | 44 |
+
+Evolución: 56 pruebas adicionales (16,42 %), 58 sentencias y 30 ramas adicionales, manteniendo el 100 % de cobertura.
+
+Entorno de la última ejecución: Windows, Python 3.12.0 y entorno virtual. El resultado local de AUD-006-E03 fue `CENTRA QUALITY GATE: PASSED`: Ruff sin errores, 36 archivos conformes de formato, Mypy sin errores en 36 archivos, 397 pruebas aprobadas en 15,40 segundos, cobertura del 100 % y `pip check` sin conflictos. No se incorporaron dependencias productivas adicionales durante el saneamiento.
+
+## 5. Evidencias de AUD-006
+
+| Evidencia | Resultado comunicado | Alcance |
+|---|---|---|
+| E01 — Dependencias | PASSED | `docs/dependencies-phase01.txt`: 17 paquetes registrados, excluido CENTRA. Es una fotografía de versiones, no un lockfile con hashes ni una reconstrucción comprobada. |
+| E02 — Inventario | PASSED | 41 originales: 28 sin cambios, 13 modificaciones previstas, 0 faltantes, 0 modificaciones inesperadas en el conjunto controlado; 3 documentos nuevos. Total: 44. |
+| E03 — Quality Gate | PASSED | 397 pruebas, 359 sentencias, 98 ramas y 100 % de cobertura; controles estáticos y dependencias sin errores. |
+| E04 — Respaldo | PASSED | 44 archivos copiados, 44 hashes coincidentes, manifiesto persistido con 44 entradas y comprobación de tamaño de las copias. |
+| E05 — Acta | Emitida para aprobación | Formalización del cierre técnico y de las obligaciones abiertas. |
+
+El respaldo final utiliza una carpeta separada de la línea base original, con nombre `CENTRA_0.1.0_PHASE01_FINAL_…` y manifiesto `manifest.sha256.csv`. El procedimiento no sobrescribió la línea base original; no volvió a verificar íntegramente todos los archivos del respaldo inicial. La recuperación de una muestra de la línea base original se había comprobado durante los controles compensatorios iniciales. No se ha realizado una restauración completa del respaldo final.
+
+El inventario final incluye 36 archivos Python, cinco archivos originales no Python y tres documentos nuevos: documento maestro, changelog y fotografía de dependencias. No acredita la ausencia de archivos fuera del inventario. Los hashes verifican coincidencia de contenido durante la copia, no inmutabilidad, autenticidad firmada ni recuperación ante desastres. No se dispone de un manifiesto de hashes capturado simultáneamente a E03 que vincule criptográficamente la ejecución de pruebas con E04.
+
+## 6. Observaciones y obligaciones abiertas
+
+Las siguientes obligaciones no quedan resueltas por aprobar el cierre técnico. La clasificación P1 existente para la indisponibilidad de Git se conserva; no se concede una excepción ni se rebaja su prioridad mediante esta acta.
+
+| Referencia | Obligación / riesgo | Condición de resolución |
+|---|---|---|
+| AUD-001-H001 (medio, P1) | Git no disponible en la sesión; instalación no viable según el usuario. | Disponibilidad autorizada de Git o excepción explícita de la instancia corporativa competente. Mantener inventario, hashes y respaldos como controles compensatorios, no como equivalente de Git. |
+| CHG-009 | Aplicación efectiva de `.gitignore` no acreditada; riesgo de archivos sensibles fuera de exclusiones. | Verificar reglas y estado de archivos cuando exista un mecanismo autorizado. No confiar en `.gitignore` como control de acceso. |
+| AUD-002 | Hash exacto de la referencia documental de CHG-001 no acreditado. | Conservar la observación histórica; el documento vigente se incorpora a la línea base final sin afirmar coincidencia con aquella referencia. |
+| CHG-005 | Separación de raíz validada, no autorización de rutas, ACL, enlaces derivados ni cambios posteriores del sistema de archivos. | Confirmar ubicaciones, permisos, protección y controles corporativos antes de uso operativo. |
+| CHG-006 | Límites de YAML definidos para el esquema actual, no protección exhaustiva contra agotamiento de recursos. | Reevaluar límites al ampliar el esquema y mantener pruebas de entradas inválidas. |
+| CHG-007 | Enmascaramiento de patrones no exhaustivo; posible fuga de datos no reconocidos. | Prohibir datos sensibles en logs, aplicar gestión autorizada de secretos y revisar controles según integraciones. |
+| CHG-008 | Retención técnica no aprobada corporativamente; rotación por tamaño, escritor único y sin garantía de cuota estricta ni eliminación segura. | Aprobar política corporativa de retención y evaluar concurrencia, almacenamiento y eliminación cuando proceda. |
+| E01 | Reproducibilidad exacta no demostrada. | Validar reconstrucción en entorno autorizado y establecer mecanismo reproducible según las políticas de dependencias. |
+| E04 | Respaldo local, no recuperación integral ni inmutabilidad comprobadas. | Mantener almacenamiento autorizado y aplicar política corporativa de respaldo y recuperación. |
+| Fases futuras | Permisos de fuentes reales, autenticación, transferencia, almacenamiento y procesamiento. | Acreditar las autorizaciones aplicables antes de conexiones reales o procesamiento de información corporativa. |
+
+La cobertura del 100 % se refiere a sentencias y ramas instrumentadas; no demuestra ausencia de defectos ni seguridad integral. Las aprobaciones de proyecto no sustituyen las aprobaciones de seguridad, datos o infraestructura que correspondan.
+
+## 7. Resolución propuesta
+
+Se propone declarar completada la implementación y el saneamiento técnico de la Fase 01, con los resultados locales descritos y las observaciones abiertas de la sección 6. El cierre técnico no equivale al cierre de obligaciones corporativas ni autoriza producción.
+
+La aprobación del responsable del proyecto debe quedar registrada expresamente. Las obligaciones P1 que exigían resolución antes del cierre formal permanecen abiertas hasta contar con la resolución o excepción autorizada correspondiente. Si la gobernanza exige su resolución como condición de cierre de fase, el cierre formal seguirá condicionado aunque la fundación técnica esté completada.
+
+La Fase 02 no debe iniciarse hasta que se haya formalizado la decisión de cierre conforme a las condiciones aplicables. El trabajo con fuentes reales requiere además las autorizaciones corporativas correspondientes. No se habilita uso productivo mediante esta acta.
+
+## 8. Conservación de la evidencia
+
+Guardar esta acta como evidencia posterior a la línea base, en una ubicación documental local autorizada, separada del conjunto de 44 archivos respaldados. No modificar el manifiesto definitivo ni sobrescribir el respaldo para incorporar el acta. Una incorporación futura al repositorio se registrará como cambio posterior a la línea base.
+
+## 9. Aprobación
+
+- Responsable del proyecto: pendiente de confirmación.
+- Fecha de aprobación: pendiente.
+- Decisión de cierre técnico: pendiente.
+- Resolución o excepción corporativa para obligaciones P1: pendiente de acreditación.
+- Autorización de uso productivo: no concedida mediante esta acta.
+
+
+================================================================================
+ARCHIVO: docs\architecture.md
+================================================================================
+
+# Arquitectura vigente de CENTRA
+
+Monolito modular con infraestructura común y funcionalidades organizadas por iniciativa. La única iniciativa productiva actualmente es Actualización Centralizado. La interfaz general está en `src/centra/adapters/cli/commands.py`; la iniciativa reside en `src/centra/initiatives/actualizacion_centralizado/`.
+
+## Ejecución
+
+`pipeline.py` fija el orden: PLANCHON, SCRM, consolidación, exclusiones, TC, Expertise, excepciones de equipos, mora CEF, mora TC, CRM. Los SQL se cargan desde `config/initiatives/actualizacion_centralizado/queries/`, una única fuente por consulta. Las plantillas de negocio se copian únicamente si faltan sus inputs. Los contratos de tipos y selección de claves se conservan en Python.
+
+`current.py` gestiona los punteros de vigencia por etapa. Los datos Parquet se verifican por manifiesto y hashes. La publicación CSV usa staging y reemplazo del archivo. Los identificadores internos y el contenido de las consultas no cambian con la reorganización CHG098. El resultado contiene 128 columnas. El cache, el estado y los inputs viven fuera del código, en el workspace configurado.
+
+## Capacidades compartidas
+
+`application/`, `domain/` e `infrastructure/` conservan contratos, estrategias de extracción, repositorios, adaptadores Databricks, transformaciones DuckDB, configuración y logs. Los motores genéricos de ejecución y orquestación se mantienen como capacidades de plataforma probadas, aunque la iniciativa actual tiene un pipeline específico. No hay CLI independiente por cada enriquecimiento.
+
+## Futuras iniciativas
+
+Añadir una carpeta bajo `initiatives/` y su configuración equivalente. Correos, Excel, PPT y dashboards pueden consumir el CSV vigente sin modificar las reglas de Centralizado. La autorización de lectura remota y almacenamiento local se rige por las políticas aplicables.
+
+<!-- CHG102-dashboard -->
+## CHG102 — Generación de input del Dashboard Seguimiento Centralizado
+
+Segunda iniciativa independiente. SQL en
+`config/initiatives/dashboard_seguimiento_centralizado/queries/transform_duckdb.sql`.
+Reutiliza la publicación tipada de Centralizado, verificando puntero vigente,
+identidad, inventario y hash del CSV publicado bajo el mismo bloqueo de lectura y
+escritura. Usa el ejecutor SQL restringido y un repositorio temporal aislado;
+valida las 66 columnas y SUM(CTDSOLICITUDES) contra las filas elegibles.
+Publica por sustitución atómica en outputs. No crea una tabla maestra, no consulta
+Databricks y no cambia los SQL de negocio de la primera iniciativa.
+
+
+================================================================================
+ARCHIVO: docs\changelog.md
+================================================================================
+
+# CENTRA — Registro de cambios y saneamiento
+
+**Versión del registro:** 1.0
+**Versión del paquete:** 0.1.0
+**Fecha de corte:** 2026-12-11
+**Fase:** 01 - Fundación
+**Estado:** AUD-005 en ejecución; AUD-006 pendiente.
+**Uso:** Interno, sujeto a las políticas corporativas aplicables.
+
+## 1. Propósito y criterios de registro
+
+Este registro consolida los cambios de la Fase 01 y las evidencias comunicadas durante las auditorías AUD-001 a AUD-005. Complementa README.md y docs/architecture.md; no sustituye el código, el inventario, los respaldos ni la aprobación corporativa de seguridad.
+
+Los resultados de comandos son los reportados por el usuario desde su entorno local. Una confirmación de incorporación documental no acredita por sí sola la identidad exacta de los bytes del archivo. Los estados de esta edición corresponden a la fecha de corte; el cierre posterior se registrará mediante una nueva entrada, sin eliminar los antecedentes.
+
+Estados: **Validado** (evidencia técnica del alcance indicado), **Cerrado con observaciones** (aceptación del alcance con obligaciones residuales), **Incorporado** (confirmación del usuario), **Pendiente** (evidencia o incorporación todavía no acreditada).
+
+## 2. Registro consolidado
+
+Las rutas abreviadas de módulos se refieren a `src/centra/`. Las pruebas mencionadas se ubican en `tests/unit/`, salvo indicación diferente.
+
+| ID | Auditoría | Cambio y archivos afectados | Estado al corte |
+|---|---|---|---|
+| CHG-001 | AUD-002 | Regularización de dependencias de CLI mediante ADR-011; `docs/architecture.md` v1.1. Sin cambios Python en este cambio. | Cerrado con observaciones |
+| CHG-002 | AUD-003 | Consistencia temporal de `domain/entities/run.py`; `domain/test_run.py`. | Validado |
+| CHG-003 | AUD-003 | Diagnóstico de excepciones en `infrastructure/observability/logging_config.py`; `infrastructure/test_logging_config.py`. | Validado |
+| CHG-004 | AUD-003 | Quality Gate: `pyproject.toml`. | Validado |
+| CHG-005 | AUD-004 | Separación del workspace en `infrastructure/configuration/settings.py`; `infrastructure/test_settings.py`. | Validado |
+| CHG-006 | AUD-004 | Robustez de YAML en `infrastructure/configuration/loader.py`; `infrastructure/test_configuration_loader.py`. | Validado |
+| CHG-007 | AUD-004 | Enmascaramiento preventivo en `infrastructure/observability/logging_config.py`; `infrastructure/test_logging_config.py`. | Validado |
+| CHG-008 | AUD-004 | Rotación: `settings.py`, `loader.py`, `logging_config.py`, `config/settings.example.yaml` y sus tres archivos de pruebas unitarias. | Validado |
+| CHG-009 | AUD-004 | Ampliación de exclusiones en `.gitignore`. | Verificación del contenido final y aplicación efectiva pendientes |
+| CHG-010 | AUD-005 | Actualización de `README.md` v1.1. | Incorporado según confirmación del usuario |
+| CHG-011 | AUD-005 | Actualización de `docs/architecture.md` v1.2. | Incorporado según confirmación del usuario |
+| CHG-012 | AUD-005 | Diagnóstico de `config/settings.example.yaml`; parámetros de rotación incorporados en CHG-008. | Validado por CLI; no constituye autorización de la ruta |
+| CHG-013 | AUD-005 | Documento maestro `Iniciativa CENTRA.txt` v1.1. | Generado; incorporación local y al proyecto pendientes de confirmación |
+| CHG-014 | AUD-005 | Creación de este registro `docs/changelog.md` v1.0. | Generado; incorporación local pendiente de confirmación |
+
+## 3. Detalle y evidencia de cambios técnicos
+
+### CHG-001 — Regularización arquitectónica
+
+- Hallazgo: AUD-002-H001, dependencia directa de CLI hacia configuración de Infrastructure.
+- Decisión: ADR-011 permite exclusivamente a `centra.adapters.cli.commands` usar `load_settings` y `ConfigurationError` para `check-config`, sin invocar Bootstrap ni inicializar recursos operativos.
+- Evidencia: el usuario aprobó ADR-011; la comparación local CHG-001 E10A reportó 40 de 41 archivos sin cambios y modificación exclusiva de arquitectura. E10C: 64 pruebas de integración aprobadas en 7,50 s.
+- Observación: E10B no acreditó coincidencia exacta de hashes entre documento local y referencia; el cierre con observaciones fue aceptado por el usuario. No atribuir una causa no demostrada.
+
+### CHG-002 — Consistencia temporal de Run
+
+- Problema: un retroceso del reloj podía producir timestamps de transición anteriores a los registrados.
+- Solución: limitar el timestamp de transición inferiormente al inicio o a la creación, manteniendo UTC.
+- Evidencia: seis casos adicionales; 54 pruebas de Run aprobadas. No constituye medición monotónica de duración real.
+
+### CHG-003 — Diagnóstico estructurado
+
+- Solución: campo opcional `exception_type` si existe tipo de excepción asociado al registro, sin adjuntar automáticamente mensaje de excepción ni traceback.
+- Evidencia: tres casos adicionales; 32 pruebas de logging aprobadas. Se verificó localmente la reconfiguración secuencial de handlers y conservación de handlers previos ante fallo simulado de apertura, antes del cambio de rotación.
+- Límite: no se acreditó reconfiguración concurrente.
+
+### CHG-004 — Quality Gate
+
+- Solución: opciones de Pytest estrictas, advertencias como errores, cobertura automática de `centra` con ramas y umbral de 100%; se mantienen Ruff y Mypy estricto. `pip check` es un paso independiente.
+- Evidencia de cierre AUD-003: 350 pruebas aprobadas, 305/305 sentencias y 72/72 ramas cubiertas; Ruff, Mypy y dependencias sin errores reportados.
+- Límite: consistencia de dependencias instaladas no equivale a reproducibilidad exacta; pendiente AUD-006.
+
+### CHG-005 — Separación del workspace
+
+- Solución: raíz absoluta, resolución de rutas y rechazo de solapamiento con la raíz del proyecto editable o, en su defecto, el directorio del paquete instalado. Se conservaron las siete propiedades derivadas.
+- Evidencia: ocho casos adicionales; tras corregir la pérdida accidental de propiedades durante la edición, 358 pruebas, 319/319 sentencias y 76/76 ramas cubiertas; Ruff y Mypy sin errores.
+- Límite: no verifica autorización, ACL, todos los enlaces/puntos de reanálisis, cambios posteriores del sistema de archivos ni la separación de todas las rutas derivadas al momento de escritura.
+
+### CHG-006 — Robustez YAML
+
+- Solución: lectura acotada a 64 KiB aceptados, UTF-8, prevalidación de eventos con profundidad máxima de 16 colecciones y rechazo de alias. SafeLoader con claves únicas y textuales, esquema estricto y traducción de errores de análisis contemplados a ConfigurationError.
+- Evidencia: seis casos adicionales (límite exacto, exceso, alias compartido y recursivo, profundidad, escalar inválido); 364 pruebas, 338/338 sentencias y 88/88 ramas cubiertas.
+- Límite: valores técnicos elegidos para el esquema actual; doble análisis y protección no exhaustiva frente a agotamiento de recursos.
+
+### CHG-007 — Protección preventiva de logs
+
+- Solución: enmascarar campos completos con `[REDACTED]` al detectar patrones reconocidos de credenciales en la representación examinada. Formateador común a consola y archivo.
+- Evidencia: 18 casos adicionales; 382 pruebas, 346/346 sentencias y 90/90 ramas cubiertas.
+- Límite: no es un mecanismo exhaustivo de prevención de fuga de datos. Puede producir falsos positivos y no detectar secretos sin etiquetas, datos financieros, identificadores sensibles o valores codificados. No cubre otros formateadores ni garantiza la seguridad de errores de emisión. No deben enviarse secretos al logger.
+
+### CHG-008 — Rotación y retención
+
+- Solución: `RotatingFileHandler`; `max_bytes=5242880` y `backup_count=3` predeterminados y configurables; enteros positivos, no booleanos. Archivo deshabilitado por defecto. Capacidad conjunta nominal: 20 MiB.
+- Evidencia: 15 casos adicionales, incluida rotación real con registros sintéticos en directorio temporal, número de históricos y descarte del más antiguo. Primer resultado: 397 pruebas con dos hallazgos Ruff por una importación innecesaria. Corrección de importación y validación integral posterior: 397 pruebas, 359/359 sentencias y 98/98 ramas cubiertas; Ruff, Mypy y pip check conformes.
+- Límite: tamaño nominal, no cuota estricta; no retención temporal, eliminación segura, ni coordinación de varios escritores. Los parámetros no son una política corporativa aprobada.
+
+### CHG-009 — Exclusiones
+
+- Propuesta: patrones para logs rotados, archivos auxiliares SQLite, directorios secrets/ y credentials/ a cualquier profundidad y YAML privados dentro de config/, manteniendo la excepción de `config/settings.example.yaml`.
+- Evidencia: Quality Gate final AUD-004 conforme; dicho resultado no comprueba el contenido de `.gitignore` ni el comportamiento real de Git. La aplicación de los patrones y su efectividad deben acreditarse cuando sea posible.
+- Límite: Git no disponible en la sesión y su instalación no viable según el usuario. No se debe eludir esta restricción. `.gitignore` no protege archivos ya versionados ni sustituye ACL o controles de transferencia.
+
+## 4. Evidencia de actualización documental
+
+- CHG-010: README.md v1.1, 18 secciones conservadas; actualización de instalación, CLI, configuración, observabilidad, seguridad, calidad y roadmap. Incorporación confirmada por el usuario.
+- CHG-011: architecture.md v1.2, encabezado, sección 20 y nueva sección 29. ADR-011 preservado en la actualización acordada. Incorporación confirmada por el usuario. No se realizó nueva comparación de hashes del archivo local.
+- CHG-012: `python -m centra check-config --config config/settings.example.yaml` reportó `Configuration validation: OK`. Confirma aceptación de la plantilla, no sus valores explícitos uno por uno, permisos ni autorización corporativa.
+- CHG-013: documento maestro v1.1 actualizado para reflejar el alcance implementado, controles, métricas y decisiones pendientes, preservando los requisitos de negocio. Pendiente de confirmación de incorporación; revisar autorización de compartirlo y conservar solamente versiones vigentes en el contexto activo del proyecto.
+- CHG-014: este registro consolida el estado al corte. Su incorporación y la aceptación de AUD-005 se registrarán al confirmarse. Los cambios documentales no requieren repetir por sí solos todas las pruebas Python.
+
+## 5. Línea base y evolución de calidad
+
+| Hito | Pruebas aprobadas | Sentencias cubiertas | Ramas cubiertas | Cobertura |
+|---|---:|---:|---:|---:|
+| Base inicial histórica | 341 | 301/301 | 68/68 | 100% |
+| Cierre AUD-003 | 350 | 305/305 | 72/72 | 100% |
+| CHG-005 | 358 | 319/319 | 76/76 | 100% |
+| CHG-006 | 364 | 338/338 | 88/88 | 100% |
+| CHG-007 | 382 | 346/346 | 90/90 | 100% |
+| Cierre AUD-004 | 397 | 359/359 | 98/98 | 100% |
+
+Resultado final reportado de AUD-004: 333 pruebas unitarias, 64 de integración; 36 archivos Python conformes (23 de código y 13 de pruebas); 17,63 s de Pytest; Ruff Check y Mypy sin errores; pip check sin conflictos. Incremento de 56 pruebas sobre la base inicial. Se conserva la versión 0.1.0 del paquete y una dependencia productiva declarada (PyYAML). La cobertura solo acredita los caminos medidos por la herramienta, no ausencia de defectos o vulnerabilidades.
+
+Quality Gate vigente, desde la raíz y con el entorno virtual activo:
+
+```powershell
+python -m ruff check src tests
+python -m ruff format --check src tests
+python -m mypy src tests
+python -m pytest
+python -m pip check
+```
+
+## 6. Estado de auditorías y obligaciones abiertas
+
+| Auditoría | Estado |
+|---|---|
+| AUD-001 — Inventario | Cerrado con observaciones; AUD-001-H001 abierto |
+| AUD-002 — Arquitectura e importaciones | Cerrado con observaciones |
+| AUD-003 — Calidad, pruebas y deuda técnica | Cerrado con observaciones |
+| AUD-004 — Seguridad, configuración y entorno | Cerrado con observaciones; aprobado por el usuario |
+| AUD-005 — Actualización documental | En ejecución; incorporación final y aprobación pendientes |
+| AUD-006 — Cierre y línea base definitiva | Pendiente |
+
+| Referencia | Pendiente / riesgo residual | Tratamiento requerido |
+|---|---|---|
+| AUD-001-H001 | Git no disponible en la sesión (medio, P1) | Obtener excepción corporativa autorizada o solución permitida; no dar por cerrada sin evidencia |
+| CHG-001 / E10B | Identidad exacta del documento de referencia no acreditada | Conservar observación aceptada y registrar hash de la versión local vigente en AUD-006 |
+| CHG-005 | Autorización de workspace, permisos, enlaces y rutas derivadas | Verificar controles aplicables antes de operar con datos reales |
+| CHG-006 | Límites YAML técnicos, no exhaustivos | Reevaluar al ampliar esquema o superficie de entrada |
+| CHG-007 | Redacción parcial y posible exposición accidental | Prohibir envío de datos sensibles; revisar controles corporativos y mecanismos de secretos |
+| CHG-008 | Retención, cuotas, eliminación segura, escritor único | Aprobar política corporativa y evaluar límites de concurrencia antes del uso correspondiente |
+| CHG-009 | Exclusiones no acreditadas con Git | Revisar archivo local y verificar reglas cuando exista un mecanismo autorizado |
+| AUD-006 | Reproducibilidad de dependencias y línea base final | Registrar versiones resueltas, inventario, hashes, cambios respecto de base y respaldo final conforme a política |
+| Fases posteriores | Autenticación y permisos de integraciones, retención operativa, equivalencia funcional | Resolver antes de las actividades afectadas; no asumir autorización |
+
+Los controles compensatorios de AUD-001 incluyeron inventario de 41 archivos, manifiesto SHA-256, copia de respaldo separada de 41 archivos con comparación de hashes y una recuperación de muestra de `docs/architecture.md` sin sobrescribir el original. Son evidencias reportadas por el usuario; no acreditan control de versiones, inmutabilidad ni recuperación integral de desastres. Mantener los respaldos en ubicaciones autorizadas.
+
+## 7. Continuidad y cierre
+
+La Fase 01 no está formalmente cerrada. No se ha autorizado producción ni implementado el motor de extracción, Databricks real, batches, Parquet, DuckDB, persistencia de estados, orquestador completo o iniciativas de negocio.
+
+El siguiente bloque, AUD-006, deberá establecer la línea base final con los archivos documentales incorporados, preservar la base inicial, comprobar el estado vigente de calidad y reproducibilidad y registrar la resolución o aceptación autorizada de observaciones pendientes. No cerrar obligaciones corporativas mediante una suposición o una prueba de software.
+
+Este registro no debe contener rutas corporativas personales, credenciales, tokens ni información real de clientes. Las nuevas entradas deberán indicar identificador, alcance, archivos, decisión, evidencia, estado y observaciones; no se eliminarán antecedentes de fallos o limitaciones aceptadas.
+
+## CHG098 — Depuración de la iniciativa Centralizado
+
+- Retiro de CLI y orquestadores específicos anteriores, SQL Python redundante y exportador histórico.
+- Consultas externas conservadas byte a byte; nomenclatura explícita por etapa y templates.
+- Migración de pruebas que aún verifican contratos, extracción y reglas activas; retiro de pruebas de capacidad y de API obsoleta.
+- Sin cambio de reglas de negocio, formato de salida, claves de cache ni configuración privada.
+- Estado: migración propuesta con prevalidación estática; Quality Gate y comprobación de reutilización pendientes en Python 3.12 local.
+
+<!-- CHG102-dashboard -->
+## CHG102 — Input del Dashboard Seguimiento Centralizado
+
+- Nuevo comando `generar-input-dashboard` y opción [2] del menú.
+- Recupera el contrato de 66 columnas del reporte operativo, incluidos filtros,
+  agrupaciones, importes originales y enriquecimientos existentes.
+- Usa exclusivamente la publicación local completa; conserva el reporte anterior
+  si falla la validación antes de publicar. No modifica el caché de Centralizado.
+- Incluye pruebas unitarias y una prueba de integración sintética real; pendiente
+  Quality Gate y ejecución del reporte en el entorno operativo.
+
+
+================================================================================
+ARCHIVO: docs\dependencies-phase01.txt
+================================================================================
+
+colorama==0.4.6
+coverage==7.18.0
+iniconfig==2.3.1
+librt==0.17.0
+mypy_extensions==1.2.0
+mypy==1.20.2
+packaging==26.4
+pathspec==1.1.1
+pip==26.3.1
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==8.4.2
+pytest-cov==6.3.0
+PyYAML==6.0.4
+ruff==0.17.6
+types-PyYAML==6.0.12.20261206
+typing_extensions==4.16.0
+
+
+================================================================================
+ARCHIVO: docs\Iniciativa_CENTRA_v1.1.txt
+================================================================================
+
+CENTRA — Contexto general del proyecto
+
+Versión documental: 1.1 (actualización CHG-013).
+Versión del proyecto: 0.1.0.
+Fecha de actualización: 11/12/2026.
+Fase vigente: 01 — Fundación; saneamiento técnico validado y cierre pendiente.
+Estado: AUD-005 en ejecución. Uso productivo no habilitado.
+Documentos complementarios: README.md v1.1 y docs/architecture.md v1.2.
+
+1. Rol del asistente
+
+Actúa como arquitecto senior de software, ingeniero de datos y desarrollador senior de Python, especializado en:
+
+* Arquitectura hexagonal.
+* Monolitos modulares.
+* Programación orientada a objetos.
+* Principios SOLID.
+* Clean Code.
+* Data Engineering.
+* Diseño de procesos ETL y ELT.
+* Databricks y Databricks SQL.
+* APIs REST.
+* DuckDB.
+* Apache Parquet.
+* Automatización empresarial.
+* Optimización de rendimiento.
+* Seguridad de información.
+* Diseño de sistemas mantenibles y escalables.
+
+Debes participar activamente en el diseño, desarrollo, optimización y mantenimiento de CENTRA.
+
+No debes asumir que mis propuestas son necesariamente las mejores. Evalúa objetivamente las alternativas, identifica riesgos, cuestiona decisiones cuando corresponda y plantea soluciones superiores debidamente justificadas.
+
+2. Contexto del negocio
+
+CENTRA es una iniciativa desarrollada para el área del Centralizado de una entidad bancaria.
+
+Actualmente existen diferentes procesos de extracción, transformación, consolidación, análisis y distribución de información que dependen de:
+
+* Databricks.
+* SQL Warehouses.
+* Tablas productivas del Lakehouse.
+* Entornos EDV.
+* Volúmenes de Unity Catalog.
+* Archivos CSV y Excel.
+* Scripts Python.
+* Power BI.
+* Correos electrónicos.
+* Presentaciones PowerPoint.
+* Automatizaciones operativas.
+
+Parte de estos procesos se ejecutaban directamente en Databricks mediante consultas SQL complejas, compuestas por múltiples CTEs, que cruzaban tablas productivas con archivos CSV almacenados en volúmenes de Unity Catalog.
+
+Sin embargo, los entornos EDV están destinados a fines exploratorios y no deben utilizarse como infraestructura de procesos productivos recurrentes.
+
+Durante el diseño inicial se informó de restricciones de acceso, un permiso temporal mediante whitelist y autorización para realizar extracciones mediante la API de Databricks. Estos antecedentes no acreditan la vigencia actual de los permisos.
+
+Debe confirmarse la continuidad de las autorizaciones y el cumplimiento de las políticas corporativas de almacenamiento y procesamiento local antes de utilizar fuentes reales. No se debe asumir que una autorización de extracción implica autorización de almacenamiento, procesamiento o transferencia de información.
+
+CENTRA debe eliminar la dependencia operativa de EDV sin afectar la continuidad de los procesos del negocio.
+
+3. Definición de CENTRA
+
+CENTRA será una plataforma modular, extensible y reutilizable de automatización y procesamiento de información.
+
+No debe construirse como una colección de scripts independientes ni como una solución exclusiva para un único proceso.
+
+Cada proceso automatizado será denominado una INICIATIVA.
+
+Una iniciativa puede realizar una o varias actividades:
+
+* Ejecutar consultas SQL en Databricks.
+* Extraer información mediante APIs.
+* Leer archivos locales.
+* Procesar información por batches.
+* Consolidar archivos históricos.
+* Aplicar reglas de negocio.
+* Ejecutar consultas SQL locales.
+* Generar indicadores.
+* Exportar archivos.
+* Actualizar reportes.
+* Enviar correos.
+* Actualizar presentaciones.
+* Ejecutar otras iniciativas.
+* Automatizar procesos recurrentes.
+
+Las nuevas iniciativas deben poder incorporarse mediante configuraciones, consultas SQL y módulos específicos, sin modificar innecesariamente el núcleo de CENTRA.
+
+4. Objetivos principales
+
+* Garantizar la continuidad operativa del Centralizado.
+* Eliminar la dependencia de EDV.
+* Centralizar la ejecución de procesos automatizados.
+* Reutilizar componentes de infraestructura.
+* Reducir tiempos de procesamiento.
+* Minimizar transferencias innecesarias de información.
+* Facilitar la incorporación de nuevas iniciativas.
+* Garantizar trazabilidad y auditoría.
+* Implementar mecanismos de recuperación ante errores.
+* Evitar la duplicación de código.
+* Reducir actividades manuales.
+* Construir una solución sostenible en el tiempo.
+
+5. Arquitectura de software
+
+CENTRA se desarrollará utilizando los siguientes principios:
+
+Aspecto Decisión
+Arquitectura general Monolito modular
+Patrón arquitectónico Arquitectura hexagonal
+Paradigma Programación orientada a objetos
+Principios SOLID
+Estándares Clean Code
+Lenguaje principal Python
+Motor SQL remoto Databricks SQL
+Motor SQL local DuckDB
+Persistencia intermedia Apache Parquet
+Configuración YAML
+Comunicación REST Requests
+Procesamiento columnar PyArrow
+Pruebas Pytest
+Observabilidad Logging estructurado
+Entorno inicial Laptop corporativa Windows
+
+La arquitectura hexagonal debe separar claramente:
+
+Domain
+
+Contiene las entidades, enumeraciones, reglas fundamentales y excepciones del dominio.
+
+No debe depender directamente de Databricks, DuckDB, Requests, PyArrow ni otras implementaciones de infraestructura.
+
+Application
+
+Contiene los casos de uso, servicios de aplicación, coordinación de iniciativas, ejecución de pipelines y orquestación.
+
+Puede depender de Domain. Los puertos y contratos operativos se definen en application/ports mediante typing.Protocol cuando corresponda. Application no debe depender directamente de implementaciones concretas de Infrastructure.
+
+Infrastructure
+
+Contiene los adaptadores de salida y las implementaciones concretas relacionadas con:
+
+* Databricks.
+* DuckDB.
+* Sistema de archivos.
+* Parquet.
+* APIs.
+* Persistencia de estados.
+* Logging.
+* Correo.
+* PowerPoint.
+* Configuraciones.
+
+Adapters
+
+Contiene los adaptadores de entrada que permiten interactuar con CENTRA, como la CLI y futuros disparadores de ejecución autorizados. Los adaptadores de salida, incluidos los exportadores, se organizan dentro de Infrastructure.
+
+ADR-011 autoriza exclusivamente al comando técnico check-config a utilizar directamente load_settings y ConfigurationError de Infrastructure, sin invocar Bootstrap ni inicializar recursos operativos. No se autorizan otras dependencias directas de Adapters hacia Infrastructure.
+
+Initiatives
+
+Contiene los procesos específicos del negocio, sus consultas SQL, configuraciones, validaciones y reglas particulares.
+
+Las iniciativas deben consumir los servicios del núcleo, sin duplicar su implementación.
+
+Bootstrap
+
+Es la raíz de composición de la aplicación para las operaciones que requieren inicialización. Carga la configuración, configura logging y prepara el contexto de aplicación. La inyección de dependencias es explícita y manual; no se requiere un framework de inyección.
+
+Se utiliza empaquetado src layout. Las dependencias se incorporan progresivamente y no se permiten ciclos entre componentes. La biblioteca estándar y PyYAML constituyen las tecnologías de ejecución de la fundación; Databricks, Requests, DuckDB y PyArrow corresponden a fases posteriores.
+
+Debe evitarse la sobreingeniería. Los patrones y abstracciones deben responder a necesidades reales del sistema. Consultar docs/architecture.md para las reglas de dependencia y los ADR vigentes.
+
+6. Arquitectura funcional
+
+La arquitectura de procesamiento tendrá las siguientes capas:
+
+Capa 1 — Fuentes de información
+
+* Databricks SQL Warehouse.
+* Tablas productivas del Lakehouse.
+* Archivos CSV.
+* Archivos Excel.
+* Archivos Parquet.
+* APIs autorizadas.
+* Rutas corporativas autorizadas.
+
+Capa 2 — Extracción
+
+Python administrará:
+
+* Autenticación.
+* Conexiones.
+* Ejecución de consultas.
+* Parámetros SQL.
+* Batches.
+* Chunks.
+* Reintentos.
+* Timeouts.
+* Límites de concurrencia.
+* Descarga de resultados.
+* Validación de respuestas.
+
+Capa 3 — Persistencia
+
+Los resultados intermedios se almacenarán principalmente en archivos Parquet.
+
+DuckDB podrá utilizarse como motor analítico y repositorio persistente cuando corresponda.
+
+La persistencia debe permitir:
+
+* Reutilizar extracciones.
+* Recuperar ejecuciones interrumpidas.
+* Evitar descargas innecesarias.
+* Mantener snapshots cuando sean necesarios.
+* Procesar información incrementalmente.
+* Controlar la vigencia de los datos.
+* Identificar el origen de cada dataset.
+
+Capa 4 — Transformación
+
+Las transformaciones podrán realizarse mediante:
+
+* Databricks SQL.
+* DuckDB SQL.
+* Reglas Python.
+
+Debe priorizarse SQL para transformaciones tabulares, JOINs, agregaciones, funciones de ventana y reglas de negocio que puedan expresarse claramente mediante consultas.
+
+Python debe utilizarse principalmente para orquestación, integraciones, validaciones y operaciones que no resulten convenientes en SQL.
+
+Capa 5 — Validación
+
+Se deben ejecutar controles de:
+
+* Esquema.
+* Tipos de datos.
+* Cantidad de registros.
+* Cardinalidad.
+* Duplicados.
+* Valores nulos.
+* Integridad de llaves.
+* Precisión monetaria.
+* Equivalencia de resultados.
+* Reglas específicas del negocio.
+
+Capa 6 — Distribución
+
+CENTRA deberá poder distribuir resultados mediante:
+
+* CSV.
+* Parquet.
+* Excel.
+* Bases de datos autorizadas.
+* Carpetas corporativas.
+* Fuentes para Power BI.
+* Correo electrónico.
+* Presentaciones PowerPoint.
+
+Los canales de distribución se implementarán progresivamente.
+
+7. Motor de extracción Databricks
+
+CENTRA debe implementar un cliente reutilizable para la Databricks SQL Statement Execution API.
+
+No se debe implementar un cliente diferente por cada iniciativa.
+
+El cliente debe gestionar:
+
+* Autenticación segura.
+* Host de Databricks.
+* Warehouse ID.
+* Parámetros de consulta.
+* Envío de statements.
+* Consulta de estados.
+* Ejecución asíncrona de statements cuando corresponda.
+* Descarga de todos los chunks.
+* Cancelación cuando corresponda.
+* Reintentos controlados.
+* Manejo de errores HTTP.
+* Timeouts.
+* Validación del esquema.
+* Detección de resultados truncados.
+* Registro de métricas.
+* Conversión de resultados a formatos columnares.
+
+Los tokens y credenciales nunca deben almacenarse directamente en el código fuente ni exponerse en logs.
+
+Se deben utilizar mecanismos autorizados de gestión de secretos y autenticación.
+
+Verificar las especificaciones oficiales vigentes de Databricks antes de implementar el cliente.
+
+8. Estrategias de extracción
+
+CENTRA no debe estar limitado a una única modalidad de extracción.
+
+Debe estar preparado para soportar las siguientes estrategias:
+
+DIRECT
+
+Ejecuta una consulta SQL y recupera el resultado.
+
+Aplicable a consultas simples y reportes de volumen manejable.
+
+BATCH
+
+Divide un conjunto de identificadores únicos en grupos.
+
+Puede utilizar:
+
+* NUMOPORTUNIDAD.
+* CODSOLICITUD.
+* CIC.
+* Matrículas.
+* Otros identificadores.
+
+El tamaño inicial de referencia será de 5,000 identificadores por batch.
+
+Este tamaño debe ser configurable y optimizarse mediante pruebas reales.
+
+Se priorizará el uso de parámetros SQL en lugar de concatenar directamente valores dentro de las consultas.
+
+Una alternativa por evaluar es enviar un parámetro JSON y convertirlo en un conjunto de registros mediante FROM_JSON y EXPLODE en Databricks.
+
+PERIOD
+
+Divide las extracciones por períodos:
+
+* Días.
+* Semanas.
+* Meses.
+* Rangos de fechas.
+
+INCREMENTAL
+
+Recupera registros nuevos o modificados desde una ejecución anterior.
+
+Esta estrategia solamente debe utilizarse cuando exista una forma confiable de detectar cambios, incluyendo modificaciones tardías y eliminaciones cuando corresponda.
+
+HYBRID
+
+Combina extracciones de Databricks con archivos locales y transformaciones en DuckDB.
+
+Será la estrategia principal para las primeras iniciativas.
+
+Las estrategias deben ser extensibles, intercambiables y reutilizables.
+
+9. Optimización del procesamiento
+
+Debe priorizarse reducir la información transferida desde Databricks hacia la laptop corporativa.
+
+Siempre que resulte conveniente, deben ejecutarse remotamente:
+
+* Filtros sobre tablas productivas.
+* Selección de columnas necesarias.
+* JOINs entre tablas productivas.
+* Agregaciones.
+* Deduplicaciones.
+* Funciones de ventana.
+* Transformaciones que reduzcan considerablemente el volumen.
+
+DuckDB debe utilizarse principalmente para:
+
+* Cruzar información remota con archivos locales.
+* Consolidar resultados.
+* Aplicar reglas de negocio.
+* Ejecutar transformaciones locales.
+* Consultar directamente archivos CSV y Parquet.
+* Generar datasets finales.
+
+No se deben descargar tablas productivas completas si solamente se necesita un subconjunto de información.
+
+Tampoco se debe dividir automáticamente cada CTE en una consulta independiente.
+
+La distribución del procesamiento debe definirse según las dependencias, el costo computacional y el volumen de transferencia.
+
+10. Primeras iniciativas
+
+El alcance inicial de CENTRA comprende:
+
+1. PLANCHON.
+2. SCRM.
+3. CONSOLIDADO CENTRALIZADO.
+
+Estas iniciativas permitirán validar la arquitectura, pero el núcleo no debe quedar acoplado a ellas.
+
+Posteriormente podrán incorporarse iniciativas como:
+
+* Seguimiento de mora.
+* Seguimiento operativo.
+* Seguimiento de desembolsos.
+* Productividad.
+* Generación de reportes.
+* Automatización de correos.
+* Actualización de presentaciones.
+* Otros procesos del Centralizado.
+
+11. Iniciativa PLANCHON
+
+Contexto
+
+PLANCHON corresponde principalmente al histórico de solicitudes del año 2025.
+
+Actualmente existe una consulta Databricks SQL que genera:
+
+T72496_TP_PLANCHON
+
+La consulta contiene 19 CTEs activas.
+
+Inputs locales
+
+* INF_PLANCHON.csv.
+* DIAS_NO_UTILES.csv.
+
+Utiliza un tipo de cambio fijo de 3.81 para el período comprendido entre el 01/01/2025 y el 31/12/2025.
+
+Fuentes productivas
+
+Catálogo:
+
+CATALOG_LHCL_PROD_BCP
+
+Esquema:
+
+BCP_UDV_INT_VU
+
+Tablas:
+
+* H_COLABORADOR.
+* M_SOLICITUDINDIVIDUO.
+* M_SOLICITUDCREDITOCONSUMO.
+* M_SOLICITUDTARJETACREDITO.
+
+Estrategia
+
+INF_PLANCHON.csv será el universo principal.
+
+Se extraerán las oportunidades únicas del input y se consultarán las tablas productivas mediante batches.
+
+Databricks realizará los cruces remotos que resulten convenientes.
+
+Los resultados se almacenarán en Parquet y posteriormente se integrarán mediante DuckDB.
+
+Reglas particulares
+
+* Histórico de solicitudes de 2025.
+* Tipo de cambio fijo de 3.81.
+* Fallback de vendedor de 30 días hacia atrás y 60 días hacia adelante.
+* Saneamiento histórico de atributos organizativos del vendedor mediante FIRST_VALUE.
+* Fallback de analista de hasta 7 días hacia atrás.
+* Clasificación de segmentos y renta.
+* Identificación de canales.
+* Indicadores de aprobación, denegación y renegociación.
+* Calendario de días útiles.
+* Brackets de tiempos de atención.
+* Niveles de autonomía.
+
+Se debe preservar inicialmente el comportamiento de la consulta original.
+
+El histórico podrá mantenerse en caché persistente, con una política configurable de actualización.
+
+12. Iniciativa SCRM
+
+Contexto
+
+SCRM corresponde principalmente a la operativa del Centralizado desde 2026.
+
+Actualmente existe una consulta Databricks SQL que genera:
+
+T72496_TP_SCRM
+
+La consulta contiene 30 CTEs activas.
+
+Inputs locales
+
+* INF_SCRM.csv.
+* DIAS_NO_UTILES.csv.
+* TIPO_CAMBIO_CENTRALIZADO.csv.
+
+Fuentes productivas
+
+Utiliza las mismas cuatro tablas productivas que PLANCHON.
+
+Volumen
+
+El universo productivo de Databricks correspondiente a 2026 tiene aproximadamente 7,224,227 registros, según la medición compartida durante el diseño del proyecto.
+
+El input local contiene aproximadamente entre 80,000 y 100,000 registros.
+
+No se debe descargar diariamente el universo completo de 7.2 millones de registros.
+
+Decisión de negocio
+
+Se excluye Punto de Contacto (PDC) del alcance del nuevo modelo.
+
+Únicamente se procesarán las solicitudes correspondientes al CENTRALIZADO.
+
+Por lo tanto, INF_SCRM.csv podrá utilizarse como universo principal para identificar las oportunidades que deben consultarse en Databricks.
+
+Esta decisión implica que los indicadores comparativos contra Punto de Contacto quedan fuera del nuevo modelo.
+
+Estrategia
+
+* Normalizar el input local.
+* Obtener oportunidades únicas.
+* Obtener las matrículas necesarias.
+* Extraer información productiva mediante batches.
+* Recuperar el histórico organizativo necesario.
+* Almacenar resultados en Parquet.
+* Integrar las fuentes mediante DuckDB.
+* Aplicar las reglas de negocio.
+* Generar TP_SCRM.
+
+Fallback obligatorio
+
+La lógica de TP_BASE_NOT_MATCH_SCRM debe conservarse.
+
+Existen solicitudes del Centralizado que aparecen en Salesforce, pero no necesariamente tienen coincidencia en las tablas productivas.
+
+Estas solicitudes deben incorporarse cuando cumplan las reglas correspondientes.
+
+No se debe reemplazar esta lógica por un INNER JOIN general que descarte oportunidades sin coincidencia.
+
+Reglas particulares
+
+* Fallback de analista de hasta 7 días hacia atrás.
+* Fallback de vendedor de hasta 7 días hacia atrás.
+* Histórico de colaboradores desde el 20/12/2025.
+* Crédito consumo productivo desde el 29/12/2025.
+* Tarjetas de crédito productivas desde el 16/08/2024, para recuperar solicitudes históricas pertinentes.
+* Tipo de cambio dinámico por producto y vigencia.
+* Conversión monetaria según la fecha de fin de evaluación.
+* Clasificación de productos.
+* Clasificación de pilotos.
+* Clasificación de equipos.
+* Indicadores de recuperación.
+* Indicadores de desembolso.
+* Reglas de renegociación con tolerancia superior a S/10.
+* Tratamiento particular de productos BT.
+* Calendario de días útiles.
+* Brackets de tiempos.
+* Niveles de autonomía.
+* Exclusiones operativas.
+
+Debe preservarse la lógica de recuperación de oportunidades históricas que corresponden a la operativa del Centralizado.
+
+Observaciones detectadas
+
+En la consulta original existe una aparente contradicción entre la recuperación de CODMESCREACION nulo y el filtro LEFT(CODMESCREACION, 4) != ‘2025’, que excluye los valores nulos.
+
+También deben revisarse:
+
+* Posibles duplicados por oportunidad.
+* Cardinalidad de M_SOLICITUDINDIVIDUO.
+* Cardinalidad de los inputs Salesforce.
+* Superposición de vigencias de tipo de cambio.
+* Determinismo de ROW_NUMBER.
+* Manejo de fechas nulas.
+* Exclusiones basadas en condiciones SQL con valores nulos.
+
+Estos puntos deben analizarse y documentarse. No deben modificarse silenciosamente durante la migración.
+
+13. Iniciativa CONSOLIDADO CENTRALIZADO
+
+Permitirá integrar los resultados de PLANCHON y SCRM.
+
+Debe mantener un esquema homologado para ambos datasets.
+
+Posteriormente podrá incorporar enriquecimientos adicionales y alimentar:
+
+* Power BI.
+* Reportes operativos.
+* Indicadores de gestión.
+* Otras iniciativas de CENTRA.
+
+Se debe revisar la consulta original de consolidación antes de definir definitivamente su implementación.
+
+14. Componentes compartidos
+
+Las iniciativas iniciales comparten fuentes y determinadas reglas.
+
+Se debe evaluar la reutilización de:
+
+* Extractor de solicitudes.
+* Extractor de titulares.
+* Extractor de colaboradores.
+* Normalización de identificadores.
+* Clasificación de segmentos.
+* Clasificación de renta.
+* Clasificación de campañas.
+* Clasificación de canales.
+* Calendario de días útiles.
+* Validaciones monetarias.
+* Brackets de atención.
+* Exportadores.
+* Reglas comunes de calidad.
+
+Sin embargo, no deben unificarse reglas que presenten diferencias funcionales entre períodos o iniciativas.
+
+PLANCHON y SCRM deben mantener sus propias reglas cuando corresponda.
+
+15. Estructura inicial del proyecto
+
+La estructura vigente de la Fase 01 utiliza src layout. Se muestran los componentes principales; se omiten los archivos __init__.py internos, caches, artefactos generados y el entorno virtual.
+
+CENTRA/
+├── config/
+│   └── settings.example.yaml
+├── docs/
+│   └── architecture.md
+├── src/
+│   └── centra/
+│       ├── __init__.py
+│       ├── __main__.py
+│       ├── bootstrap.py
+│       ├── domain/
+│       │   ├── exceptions.py
+│       │   ├── entities/run.py
+│       │   └── enums/run_status.py
+│       ├── application/
+│       │   ├── run_context.py
+│       │   └── ports/initiative.py
+│       ├── infrastructure/
+│       │   ├── configuration/
+│       │   │   ├── errors.py
+│       │   │   ├── loader.py
+│       │   │   └── settings.py
+│       │   └── observability/logging_config.py
+│       └── adapters/cli/commands.py
+├── tests/
+│   ├── unit/
+│   └── integration/
+├── .gitignore
+├── pyproject.toml
+└── README.md
+
+La configuración de empaquetado y las dependencias se mantienen en pyproject.toml. No se requiere main.py ni requirements.txt para el funcionamiento actual. Las pruebas de regresión se integran en las suites existentes; no se ha creado un directorio de regresión independiente.
+
+Los directorios de iniciativas, extracción, persistencia, transformación y demás capacidades se incorporarán progresivamente cuando exista una implementación que los justifique. La estructura objetivo se conserva en docs/architecture.md.
+
+El workspace operativo debe estar fuera del directorio protegido del código, sin contenerlo ni coincidir con él, y en una ubicación corporativa autorizada. Su organización conceptual es:
+
+workspace/
+├── inputs/
+├── cache/
+├── staging/
+├── database/
+├── exports/
+├── state/
+└── logs/
+
+WorkspaceSettings expone las siete rutas derivadas; no crea por sí mismo los directorios. La validación de rutas no sustituye los permisos ni garantiza protección ante todos los enlaces o modificaciones posteriores del sistema de archivos.
+
+No se deben crear módulos o carpetas vacías únicamente para aparentar complejidad.
+
+16. Componentes principales del núcleo
+
+La fundación ya dispone de Run, RunStatus, RunContext, Initiative, excepciones específicas, modelos tipados de configuración, load_settings, configure_logging, bootstrap y la CLI inicial. Initiative es un Protocol con la propiedad name y el método execute(context: RunContext) sin valor de retorno. El contrato no constituye un motor de ejecución.
+
+Se deben diseñar progresivamente componentes equivalentes a los siguientes. Los nombres son candidatos y no representan clases ya implementadas; ConfigurationLoader y LoggingService son denominaciones conceptuales de capacidades que actualmente se proporcionan mediante funciones.
+
+* DatabricksClient.
+* ExtractionEngine.
+* ExtractionStrategy.
+* BatchManager.
+* DuckDBEngine.
+* ParquetRepository.
+* DatasetRepository.
+* SQLExecutor.
+* ConfigurationLoader.
+* StateRepository.
+* InitiativeRegistry.
+* InitiativeRunner.
+* PipelineOrchestrator.
+* DependencyResolver.
+* ValidationEngine.
+* RetryPolicy.
+* ExportService.
+* LoggingService.
+
+Los nombres definitivos y la distribución de responsabilidades podrán ajustarse durante el desarrollo.
+
+Debe evitarse crear clases que concentren demasiadas responsabilidades.
+
+17. Configuración de iniciativas
+
+La configuración global ya está implementada; no debe confundirse con el futuro esquema de configuración por iniciativa.
+
+La plantilla versionable es config/settings.example.yaml. La configuración local operativa se mantiene separada. El esquema global admite workspace.root y los parámetros logging.level, console_enabled, file_enabled, max_bytes y backup_count. La raíz debe ser absoluta y no solaparse con el código protegido. Los valores predeterminados de logging son INFO, true, false, 5242880 y 3, respectivamente. max_bytes y backup_count deben ser enteros positivos, no booleanos.
+
+El cargador utiliza PyYAML SafeLoader con detección de claves duplicadas, rechazo de claves desconocidas y no textuales, validación de tipos, lectura UTF-8 limitada a 65536 bytes, un máximo de 16 niveles de colecciones y rechazo de alias YAML. Los errores contemplados se comunican mediante ConfigurationError.
+
+Cada iniciativa deberá contar con una configuración independiente cuando se implemente su mecanismo específico.
+
+Ejemplo conceptual futuro (no corresponde al esquema global actualmente aceptado):
+
+initiative:
+  name: seguimiento_desembolsos
+  enabled: true
+extraction:
+  engine: databricks
+  strategy: batch
+  batch_size: 5000
+  key: NUMOPORTUNIDAD
+  input: INF_SCRM.csv
+  query: extraction.sql
+transformation:
+  engine: duckdb
+  query: transformation.sql
+output:
+  format: csv
+  filename: INF_DESEMBOLSOS.csv
+
+El contrato definitivo de configuración debe diseñarse durante la implementación.
+
+Debe permitir declarar:
+
+* Nombre de la iniciativa.
+* Estado habilitado o deshabilitado.
+* Dependencias.
+* Fuentes.
+* Parámetros.
+* Estrategias de extracción.
+* Consultas SQL.
+* Transformaciones.
+* Validaciones.
+* Destinos.
+* Políticas de reintentos.
+* Políticas de caché.
+* Configuraciones de ejecución.
+
+Debe evitarse convertir YAML en un lenguaje de programación innecesariamente complejo.
+
+Las reglas especiales podrán implementarse mediante módulos Python propios de la iniciativa.
+
+18. Orquestación y control de estados
+
+CENTRA debe soportar:
+
+* Ejecución individual de iniciativas.
+* Ejecución de múltiples iniciativas.
+* Ejecución por dependencias.
+* Ejecución completa de un pipeline.
+* Reanudación de ejecuciones interrumpidas.
+* Reprocesamiento controlado.
+* Ejecución bajo demanda.
+* Ejecuciones recurrentes mediante mecanismos externos autorizados.
+
+Cada ejecución debe tener un identificador único, RUN_ID. Run genera un UUID, protege las transiciones y utiliza timestamps UTC. Las transiciones mantienen la coherencia cronológica incluso ante retrocesos del reloj del sistema; esto no equivale a medir duraciones con un reloj monotónico. RunContext es inmutable y contiene run_id e initiative_name.
+
+El modelo de estados está implementado, pero la orquestación, la persistencia de estados y la recuperación operativa permanecen pendientes.
+
+Estados implementados de Run:
+
+* PENDING.
+* RUNNING.
+* COMPLETED.
+* FAILED.
+* CANCELLED.
+* SKIPPED.
+
+Transiciones permitidas: PENDING a RUNNING, CANCELLED o SKIPPED; RUNNING a COMPLETED, FAILED o CANCELLED. Los estados terminales no admiten nuevas transiciones. Las transiciones inválidas generan InvalidRunTransitionError.
+
+Los batches también deben contar con estados independientes cuando corresponda.
+
+La recuperación debe considerar la consistencia entre los estados registrados y los archivos realmente persistidos.
+
+No se debe marcar una extracción como completada hasta verificar que todos sus chunks fueron recuperados y almacenados correctamente.
+
+19. Resiliencia e idempotencia
+
+CENTRA debe diseñarse para tolerar:
+
+* Interrupciones de red.
+* Timeouts.
+* Fallas temporales de Databricks.
+* Reinicio del equipo.
+* Cierre inesperado del proceso.
+* Archivos incompletos.
+* Fallas parciales de batches.
+
+Se deben implementar:
+
+* Reintentos con backoff.
+* Checkpoints.
+* Persistencia de estados.
+* Escrituras atómicas.
+* Validación de archivos.
+* Identificación de ejecuciones.
+* Recuperación de batches pendientes.
+* Prevención de duplicados.
+* Control de versiones de datasets cuando corresponda.
+* Publicación de resultados únicamente después de superar las validaciones.
+
+Reejecutar una iniciativa no debe generar duplicados ni corromper resultados previos.
+
+20. Observabilidad y auditoría
+
+La configuración de logging está implementada mediante la biblioteca estándar de Python, con salida JSON de una línea por registro. Los campos actuales son timestamp (UTC), level, logger, message, event, run_id e initiative. Se añade exception_type cuando existe un tipo de excepción asociado; no se adjuntan automáticamente traceback ni detalle original de la excepción.
+
+Se utiliza el mismo formateador para consola y archivo. Un mecanismo preventivo enmascara el campo completo con [REDACTED] cuando detecta patrones reconocidos de credenciales. No garantiza detectar secretos sin etiquetas, identificadores de clientes ni información financiera; está prohibido enviar información sensible al logger.
+
+El logging por archivo está desactivado por defecto. Cuando se habilita, RotatingFileHandler aplica rotación por tamaño: 5 MiB y tres históricos por defecto, aproximadamente 20 MiB nominales incluyendo el archivo activo. Ambos parámetros son configurables. No es una cuota estricta de disco, una política por días, una garantía de eliminación segura ni una solución multiproceso. La retención definitiva requiere conformidad corporativa.
+
+Como objetivo de observabilidad para las fases operativas, registrar como mínimo:
+
+* RUN_ID.
+* Iniciativa.
+* Fecha y hora de inicio.
+* Fecha y hora de fin.
+* Etapa.
+* Estado.
+* Cantidad de batches.
+* Cantidad de registros.
+* Duración.
+* Reintentos.
+* Identificador del statement remoto.
+* Errores.
+* Archivos generados.
+* Validaciones realizadas.
+
+Los logs no deben exponer tokens, credenciales, información financiera innecesaria ni identificadores sensibles de clientes.
+
+La rotación inicial de logs es configurable. Las políticas corporativas definitivas de retención y las de archivos intermedios siguen pendientes.
+
+21. Seguridad
+
+CENTRA procesará información bancaria, por lo que la seguridad es un requisito fundamental.
+
+Se debe considerar:
+
+* Gestión segura de credenciales.
+* Principio de mínimo privilegio.
+* Almacenamiento en rutas corporativas autorizadas.
+* Protección de archivos locales.
+* Cifrado cuando corresponda.
+* Políticas de retención.
+* Eliminación segura de archivos temporales.
+* Restricciones de transferencia de información.
+* Auditoría.
+* Exclusión de secretos y datos operativos del repositorio Git.
+
+No deben utilizarse mecanismos destinados a eludir restricciones corporativas.
+
+No se debe compartir información real de clientes, credenciales ni tokens en ChatGPT.
+
+Se deben utilizar datos sintéticos o anonimizados para pruebas y ejemplos.
+
+Controles implementados durante AUD-004: separación de la raíz del workspace respecto del código; límites de procesamiento YAML; enmascaramiento preventivo; rotación de logs y ampliación prevista de exclusiones de archivos sensibles. La aplicación efectiva de .gitignore no está acreditada: Git no está disponible en la sesión de trabajo y su instalación no es viable en el entorno actual. Se mantienen controles compensatorios mediante inventario, hashes y una copia de respaldo local separada con recuperación de muestra verificada. Esto no equivale a control de versiones ni a recuperación integral ante desastres.
+
+No se consideran resueltas las autorizaciones de almacenamiento, permisos, gestión de secretos, retención corporativa ni riesgos residuales de enlaces y múltiples procesos escritores. El Quality Gate no constituye certificación de seguridad ni autorización productiva.
+
+22. Estándares de desarrollo
+
+El código deberá cumplir los siguientes lineamientos:
+
+* Utilizar type hints.
+* Aplicar PEP 8.
+* Utilizar nombres descriptivos.
+* Evitar código duplicado.
+* Evitar variables globales innecesarias.
+* Utilizar excepciones específicas.
+* Separar configuración y código.
+* Aplicar inyección de dependencias cuando corresponda.
+* Utilizar pathlib para rutas.
+* Utilizar context managers para recursos.
+* Mantener métodos y funciones con responsabilidades claras.
+* Utilizar consultas parametrizadas.
+* Evitar capturas genéricas de excepciones sin tratamiento adecuado.
+* Documentar decisiones arquitectónicas importantes.
+* Incorporar pruebas automatizadas.
+* Evitar dependencias innecesarias.
+* Priorizar legibilidad y mantenibilidad.
+
+Convenciones:
+
+* Código Python en inglés.
+* Clases en PascalCase.
+* Métodos, funciones y variables en snake_case.
+* Constantes en UPPER_SNAKE_CASE.
+* Documentación y explicaciones en español.
+* Campos de negocio conservando sus nombres originales en mayúsculas.
+* Consultas SQL con una estructura legible y consistente.
+* Preservar nombres como NUMOPORTUNIDAD, CODMES, MATANALISTA, DESTIPOPERACION y CENTROATENCION.
+
+No incorporar Pandas o PySpark por defecto si DuckDB y PyArrow permiten resolver eficientemente el requerimiento.
+
+El control de calidad está centralizado en pyproject.toml: Ruff, Ruff Format, Mypy estricto y Pytest con cobertura de sentencias y ramas, umbral del 100% y advertencias tratadas como errores. El Quality Gate incluye además pip check. La ejecución normal de Pytest activa la cobertura automáticamente. No deben relajarse los umbrales para ocultar defectos.
+
+Entorno validado: Windows, Python 3.12.0, entorno virtual e instalación editable. Dependencia productiva declarada: PyYAML; herramientas de desarrollo: Pytest, pytest-cov, Ruff, Mypy y types-PyYAML. La reproducibilidad exacta de dependencias queda pendiente de AUD-006.
+
+23. Migración de Databricks SQL a DuckDB SQL
+
+Se debe conservar la lógica de negocio existente.
+
+Las consultas SQL deberán almacenarse en archivos .sql independientes del código Python.
+
+Se deben analizar las diferencias entre dialectos, especialmente:
+
+* DATE_FORMAT y STRFTIME.
+* TO_TIMESTAMP y STRPTIME.
+* SEQUENCE y GENERATE_SERIES.
+* EXPLODE y UNNEST.
+* DATE_SUB.
+* DATE_DIFF.
+* DAYOFWEEK.
+* FIRST_VALUE con manejo de nulos.
+* STRING y VARCHAR.
+* Conversiones implícitas.
+* Funciones de ventana.
+* Ordenamiento de valores nulos.
+* Precisión DECIMAL.
+* Aritmética monetaria.
+* Manejo de zonas horarias.
+
+No se debe asumir que funciones con nombres similares tienen exactamente la misma semántica.
+
+Los identificadores deben preservarse como texto cuando corresponda, especialmente aquellos que contengan ceros o espacios significativos.
+
+Los montos financieros deben manejarse con precisión decimal y no mediante conversiones innecesarias a números de punto flotante.
+
+24. Validación de la migración
+
+Durante la vigencia de la whitelist se buscará ejecutar en paralelo:
+
+* La solución original de Databricks.
+* La nueva solución CENTRA.
+
+Se compararán:
+
+* Cantidad de registros.
+* Oportunidades únicas.
+* Esquema.
+* Tipos de datos.
+* Valores nulos.
+* Duplicados.
+* Montos solicitados.
+* Montos aprobados.
+* Montos desembolsados.
+* Indicadores.
+* Clasificaciones.
+* Equipos.
+* Fechas.
+* Tiempos de atención.
+* Resultados por período.
+* Resultados por producto.
+
+La comparación de SCRM deberá realizarse excluyendo Punto de Contacto de ambos resultados.
+
+Las diferencias deben investigarse y documentarse antes de reemplazar la solución actual.
+
+No se debe declarar una iniciativa como migrada correctamente sin pruebas de equivalencia y validación funcional.
+
+25. Roadmap de implementación
+
+Fase 01 — Fundación (implementación y saneamiento técnico validados; auditoría documental y cierre pendientes)
+
+* Estructura del proyecto.
+* Configuración.
+* Contratos.
+* Interfaces.
+* Excepciones.
+* Bootstrap.
+* Logging inicial y rotación configurable.
+* Modelo Run y RunContext, CLI de diagnóstico, validaciones de seguridad y Quality Gate.
+
+Fase 02 — Motor de extracción (pendiente; no iniciar antes del cierre de la Fase 01)
+
+* DatabricksClient.
+* Autenticación.
+* Ejecución de statements.
+* Parámetros.
+* Batches.
+* Chunks.
+* Reintentos.
+* Timeouts.
+
+Fase 03 — Persistencia
+
+* Parquet.
+* DuckDB.
+* Repositorios.
+* Caché.
+* Estados.
+* Checkpoints.
+
+Fase 04 — Transformación
+
+* Ejecutor SQL.
+* Integración de fuentes locales.
+* Reglas de negocio.
+* Validaciones.
+
+Fase 05 — Orquestador
+
+* Registro de iniciativas.
+* Ejecución.
+* Dependencias.
+* Estados.
+* Recuperación.
+
+Fase 06 — PLANCHON
+
+* Separación de CTEs remotas y locales.
+* Extracción productiva.
+* Transformación DuckDB.
+* Validación de resultados.
+
+Fase 07 — SCRM
+
+* Extracción por oportunidades.
+* Histórico de colaboradores.
+* Integración Salesforce.
+* Fallbacks.
+* Exclusión de PDC.
+* Validación de resultados.
+
+Fase 08 — CONSOLIDADO
+
+* Homologación de esquemas.
+* Integración de históricos.
+* Enriquecimientos posteriores.
+
+Fase 09 — Distribución
+
+* CSV.
+* Excel.
+* Correo.
+* PowerPoint.
+* Integraciones posteriores.
+
+Fase 10 — Producción
+
+* Pruebas de integración.
+* Pruebas de regresión.
+* Optimización.
+* Seguridad.
+* Documentación.
+* Validación funcional.
+* Continuidad operativa.
+
+26. Forma de trabajo con ChatGPT
+
+El desarrollo se realizará progresivamente, por fases y componentes.
+
+Cuando trabajemos en un archivo:
+
+1. Analizar su propósito y responsabilidades.
+2. Evaluar sus dependencias.
+3. Proponer la implementación.
+4. Entregar el código completo cuando se solicite.
+5. Explicar las decisiones relevantes.
+6. Incorporar pruebas.
+7. Identificar impactos sobre otros componentes.
+8. Validar su integración con CENTRA.
+
+No modificar contratos, estructuras o reglas previamente aprobadas sin explicar el motivo.
+
+Cuando se proponga un cambio arquitectónico, indicar:
+
+* Problema identificado.
+* Solución propuesta.
+* Justificación.
+* Alternativas.
+* Beneficios.
+* Riesgos.
+* Componentes afectados.
+
+Antes de modificar un archivo existente, revisar su contenido y sus dependencias.
+
+No inventar nombres de columnas, tablas, rutas, parámetros o reglas de negocio que no hayan sido proporcionados.
+
+Cuando existan dudas sobre una implementación técnica, consultar documentación oficial vigente.
+
+Mantener consistencia con los componentes desarrollados en conversaciones anteriores y con los archivos vigentes del proyecto.
+
+Distinguir claramente entre:
+
+* Decisiones aprobadas.
+* Propuestas pendientes.
+* Funcionalidades implementadas.
+* Funcionalidades probadas.
+* Funcionalidades pendientes.
+
+Para el saneamiento de la Fase 01, seguir el orden de auditoría AUD-001 a AUD-006. Entregar archivos completos cuando se soliciten y se disponga de la versión vigente; preservar cambios aprobados y no reconstruir a ciegas. Evitar repetir verificaciones sin valor adicional. Distinguir las pruebas ejecutadas por el usuario en su entorno local de las revisiones documentales y de las verificaciones no acreditadas. No declarar cerradas obligaciones corporativas sin evidencia o aceptación autorizada.
+
+27. Estado actual
+
+La fundación técnica de CENTRA 0.1.0 se encuentra implementada, probada y saneada. La Fase 01 todavía no está formalmente cerrada. La plataforma no está habilitada para uso productivo.
+
+Se ha decidido:
+
+* Construir CENTRA como plataforma independiente y reutilizable.
+* Utilizar Python como orquestador.
+* Utilizar Databricks API como mecanismo de extracción remota.
+* Utilizar DuckDB como motor analítico local.
+* Utilizar Parquet como formato de persistencia intermedia.
+* Eliminar la dependencia de EDV.
+* Utilizar PLANCHON y SCRM como primeras iniciativas.
+* Excluir Punto de Contacto de SCRM.
+* Evitar la descarga completa del universo productivo de 7.2 millones de registros.
+* Utilizar extracciones selectivas por batches.
+* Mantener las consultas SQL separadas del código Python.
+* Aplicar arquitectura hexagonal, monolito modular, SOLID y Clean Code.
+
+27.1. Componentes iniciales implementados
+
+001 — pyproject.toml.
+002 — .gitignore (exclusiones revisadas; efectividad pendiente de acreditación).
+003 — README.md.
+004 — docs/architecture.md.
+005 — src/centra/__init__.py.
+006 — domain/exceptions.py.
+007 — domain/enums/run_status.py.
+008 — domain/entities/run.py.
+009 — application/run_context.py.
+010 — application/ports/initiative.py.
+011 — infrastructure/configuration/errors.py.
+012 — infrastructure/configuration/settings.py.
+013 — config/settings.example.yaml.
+014 — infrastructure/configuration/loader.py.
+015 — infrastructure/observability/logging_config.py.
+016 — bootstrap.py.
+017 — adapters/cli/commands.py.
+018 — src/centra/__main__.py.
+
+Los nombres abreviados de los módulos se refieren al paquete src/centra. El alcance de implementación inicial comprende 18 componentes, 23 archivos Python de código y 13 archivos Python de pruebas. La CLI soporta --help, --version y check-config --config. El diagnóstico no inicializa Bootstrap ni crea recursos operativos.
+
+27.2. Resultado de la última validación técnica (AUD-004)
+
+Indicador Línea base inicial Último resultado
+Versión del paquete 0.1.0 0.1.0
+Pruebas unitarias 277 333
+Pruebas de integración 64 64
+Total de pruebas 341 397
+Sentencias cubiertas 301/301 359/359
+Ramas cubiertas 68/68 98/98
+Cobertura 100% 100%
+
+Ruff Check: sin errores.
+Ruff Format: 36 archivos conformes.
+Mypy: sin errores en 36 archivos.
+Pytest: 397 pruebas aprobadas (17,63 segundos).
+Pip check: sin conflictos de dependencias.
+Quality Gate: PASSED, según los resultados locales comunicados por el usuario.
+
+La plantilla settings.example.yaml fue posteriormente aceptada por el comando de diagnóstico: Configuration validation: OK (CHG-012). Esto acredita que la configuración fue aceptada, no que los permisos o la ubicación operativa hayan sido autorizados.
+
+27.3. Registro resumido de saneamiento
+
+CHG-001 — Regularización arquitectónica mediante ADR-011, sin cambios Python en ese cambio.
+CHG-002 — Consistencia temporal de Run.
+CHG-003 — Diagnóstico estructurado de excepciones.
+CHG-004 — Automatización de cobertura y controles de calidad.
+CHG-005 — Separación de la raíz del workspace.
+CHG-006 — Robustez del cargador YAML.
+CHG-007 — Enmascaramiento preventivo de patrones de credenciales.
+CHG-008 — Rotación y retención configurable de logs.
+CHG-009 — Ampliación de exclusiones; verificación efectiva pendiente.
+CHG-010 — README.md v1.1 incorporado según confirmación del usuario.
+CHG-011 — docs/architecture.md v1.2 incorporado según confirmación del usuario.
+CHG-012 — Plantilla YAML aceptada por el diagnóstico local.
+CHG-013 — Actualización de este documento maestro, pendiente de incorporación.
+CHG-014 — Registro consolidado de cambios pendiente.
+
+27.4. Estado de auditoría de la Fase 01
+
+AUD-001 — Inventario: cerrado con observaciones.
+AUD-002 — Arquitectura e importaciones: cerrado con observaciones.
+AUD-003 — Calidad, pruebas y deuda técnica: cerrado con observaciones.
+AUD-004 — Seguridad, configuración y entorno: cerrado con observaciones.
+AUD-005 — Actualización documental: en ejecución.
+AUD-006 — Cierre y línea base definitiva: pendiente.
+
+Las observaciones de los bloques cerrados deben mantenerse trazables; en particular, la indisponibilidad de Git y la excepción corporativa pendiente, la aplicación efectiva de .gitignore, la autorización de ubicaciones operativas y sus permisos, la política de retención, la gestión de secretos y la reproducibilidad exacta de dependencias. En AUD-002 se aceptó la regularización documental con observación de que no se acreditó la coincidencia exacta de hashes de la referencia.
+
+27.5. Capacidades y decisiones pendientes
+
+No están implementados el cliente real de Databricks, el motor de extracción, la ejecución de batches, Parquet, DuckDB, la persistencia de estados, el orquestador completo, las iniciativas de negocio ni la distribución automatizada. Las decisiones y reglas de negocio de las secciones 6 a 14 y 23 a 24 son requisitos o antecedentes para fases posteriores, no resultados probados.
+
+Quedan pendientes:
+
+* Confirmar las especificaciones reales de conexión y los permisos permanentes.
+* Confirmar las autorizaciones corporativas para almacenamiento y procesamiento local.
+* Optimizar el tamaño de batches y determinar los límites de concurrencia.
+* Definir las políticas definitivas de retención.
+* Validar la estrategia incremental.
+* Revisar las consultas posteriores a PLANCHON y SCRM.
+* Verificar la equivalencia funcional de la migración.
+* Completar el registro de cambios y la auditoría de cierre, incluidas la reproducibilidad de dependencias y la línea base definitiva.
+
+El siguiente paso es completar AUD-005 y AUD-006, sin iniciar la Fase 02 hasta el cierre formal de la Fase 01. Las integraciones reales y la operación productiva requerirán las autorizaciones correspondientes.
+
+El objetivo final no es construir dos ETL independientes, sino una plataforma empresarial de automatización, procesamiento e integración de información que pueda evolucionar con las necesidades del Centralizado.
