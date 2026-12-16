@@ -1,0 +1,1087 @@
+================================================================================
+ARCHIVO: src\centra\application\dataset_output_verifier.py
+================================================================================
+
+"""Verify published output associated with the exact run and expected plan."""
+
+from centra.application.ports.dataset_repository import DatasetRepository
+from centra.application.run_context import RunContext
+from centra.domain.dataset import DatasetKey, check_digest
+from centra.domain.pipeline import OrchestrationError
+
+
+class DatasetOutputVerifier:
+    def __init__(
+        self,
+        repository: DatasetRepository,
+        *,
+        name: str,
+        revision: str,
+        expected_plan_digest: str,
+        max_age_seconds: int,
+    ) -> None:
+        DatasetKey(name, "validation", revision)
+        check_digest(expected_plan_digest)
+        if type(max_age_seconds) is not int or max_age_seconds < 0:
+            raise OrchestrationError("Invalid output verification age.")
+        self._repository = repository
+        self._name = name
+        self._revision = revision
+        self._plan = expected_plan_digest
+        self._max_age = max_age_seconds
+
+    def __call__(self, context: RunContext) -> None:
+        key = DatasetKey(self._name, context.run_id.hex, self._revision)
+        snapshot = self._repository.lookup(key, self._max_age)
+        if snapshot is None or snapshot.key != key:
+            raise OrchestrationError("Expected run output is not available.")
+        if snapshot.plan_digest != self._plan:
+            raise OrchestrationError("Published output plan differs.")
+
+
+================================================================================
+ARCHIVO: src\centra\application\dependency_resolver.py
+================================================================================
+
+"""Resolve the transitive dependency graph deterministically before any work."""
+
+from centra.application.initiative_registry import InitiativeRegistry
+from centra.domain.pipeline import MAX_INITIATIVES, InitiativeSpec, OrchestrationError
+
+
+class DependencyResolver:
+    def __init__(self, registry: InitiativeRegistry) -> None:
+        self._registry = registry
+
+    def resolve(self, roots: tuple[str, ...]) -> tuple[InitiativeSpec, ...]:
+        if not 1 <= len(roots) <= MAX_INITIATIVES:
+            raise OrchestrationError("Invalid pipeline selection size.")
+        if len(set(roots)) != len(roots):
+            raise OrchestrationError("Duplicate selected initiative.")
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        ordered: list[InitiativeSpec] = []
+
+        def visit(name: str) -> None:
+            if name in visited:
+                return
+            if name in visiting:
+                raise OrchestrationError("Cyclic initiative dependency.")
+            spec = self._registry.get(name).spec
+            visiting.add(name)
+            for dependency in spec.dependencies:
+                visit(dependency)
+            visiting.remove(name)
+            visited.add(name)
+            ordered.append(spec)
+
+        for name in roots:
+            visit(name)
+        return tuple(ordered)
+
+
+================================================================================
+ARCHIVO: src\centra\application\exceptions.py
+================================================================================
+
+"""Exceptions for CENTRA application operations."""
+
+
+class ApplicationError(Exception):
+    """Base exception for application operation failures."""
+
+
+class ExtractionError(ApplicationError):
+    """Base exception for extraction operation failures."""
+
+
+class QueryExecutionError(ExtractionError):
+    """Raised when a query cannot be executed or recovered successfully."""
+
+
+class ResultDeliveryError(ExtractionError):
+    """Raised when extracted data cannot be delivered to its consumer."""
+
+
+================================================================================
+ARCHIVO: src\centra\application\extraction_engine.py
+================================================================================
+
+"""Coordinate planning and provisional execution without persistence."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from centra.application.exceptions import ExtractionError, ResultDeliveryError
+from centra.application.ports.extraction_strategy import ExtractionStrategy
+from centra.application.ports.query_executor import QueryExecutor, ResultConsumer
+from centra.domain.entities.extraction_request import ExtractionRequest
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionSummary:
+    """Aggregate verified metrics only after the entire plan succeeds."""
+
+    request_count: int
+    received_rows: int
+    received_chunks: int
+    downloaded_bytes: int
+    retry_count: int
+    elapsed_seconds: float
+
+
+class ExtractionEngine:
+    """Execute strategies sequentially with a fresh consumer per request."""
+
+    def __init__(self, executor: QueryExecutor) -> None:
+        self._executor = executor
+
+    def execute(
+        self,
+        request: ExtractionRequest,
+        strategy: ExtractionStrategy,
+        consumer_factory: Callable[[int, ExtractionRequest], ResultConsumer],
+    ) -> ExtractionSummary:
+        """Return a summary only if every planned request completes.
+
+        The caller owns every consumer and must discard ALL provisional output
+        on failure, including output of earlier successful requests.
+        """
+        count = rows = chunks = downloaded = retries = 0
+        elapsed = 0.0
+        try:
+            for planned in strategy.plan(request):
+                try:
+                    consumer = consumer_factory(count, planned)
+                except Exception:
+                    raise ResultDeliveryError(
+                        "Could not create provisional consumer."
+                    ) from None
+                result = self._executor.execute(planned, consumer)
+                count += 1
+                rows += result.received_rows
+                chunks += result.received_chunks
+                downloaded += result.downloaded_bytes
+                retries += result.retry_count
+                elapsed += result.elapsed_seconds
+        except ExtractionError:
+            raise
+        except Exception:
+            raise ExtractionError("Extraction plan failed.") from None
+        return ExtractionSummary(count, rows, chunks, downloaded, retries, elapsed)
+
+
+================================================================================
+ARCHIVO: src\centra\application\initiative_registry.py
+================================================================================
+
+"""Register explicit initiatives and their durable completion verifiers."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from centra.application.ports.initiative import Initiative
+from centra.application.run_context import RunContext
+from centra.domain.pipeline import MAX_INITIATIVES, InitiativeSpec, OrchestrationError
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredInitiative:
+    spec: InitiativeSpec
+    initiative: Initiative
+    verify: Callable[[RunContext], None]
+    enabled: bool
+
+
+class InitiativeRegistry:
+    def __init__(self) -> None:
+        self._entries: dict[str, RegisteredInitiative] = {}
+
+    def register(
+        self,
+        initiative: Initiative,
+        *,
+        revision: str,
+        verify: Callable[[RunContext], None],
+        dependencies: tuple[str, ...] = (),
+        enabled: bool = True,
+    ) -> None:
+        spec = InitiativeSpec(initiative.name, revision, dependencies)
+        if spec.name in self._entries:
+            raise OrchestrationError("Initiative already registered.")
+        if len(self._entries) >= MAX_INITIATIVES:
+            raise OrchestrationError("Registry capacity exceeded.")
+        self._entries[spec.name] = RegisteredInitiative(
+            spec, initiative, verify, enabled
+        )
+
+    def get(self, name: str) -> RegisteredInitiative:
+        entry = self._entries.get(name)
+        if entry is None:
+            raise OrchestrationError("Initiative is not registered.")
+        if not entry.enabled or entry.initiative.name != entry.spec.name:
+            raise OrchestrationError("Initiative is disabled or identity changed.")
+        return entry
+
+
+================================================================================
+ARCHIVO: src\centra\application\initiative_runner.py
+================================================================================
+
+"""Execute a claimed run and verify its outputs before committing completion."""
+
+from centra.application.initiative_registry import RegisteredInitiative
+from centra.application.ports.state_repository import StateRepository
+from centra.application.run_context import RunContext
+from centra.domain.entities.run import Run
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.pipeline import OrchestrationError
+
+
+class InitiativeRunner:
+    def __init__(self, states: StateRepository) -> None:
+        self._states = states
+
+    @staticmethod
+    def _context(snapshot: RunSnapshot) -> RunContext:
+        return RunContext(
+            run_id=snapshot.run_id, initiative_name=snapshot.initiative_name
+        )
+
+    def verify(self, entry: RegisteredInitiative, snapshot: RunSnapshot) -> None:
+        try:
+            entry.verify(self._context(snapshot))
+        except Exception:
+            raise OrchestrationError(
+                "Durable initiative output verification failed."
+            ) from None
+
+    def execute(
+        self, entry: RegisteredInitiative, snapshot: RunSnapshot
+    ) -> RunSnapshot:
+        if entry.spec.name != snapshot.initiative_name:
+            raise OrchestrationError("Run initiative identity differs.")
+        if snapshot.status is RunStatus.COMPLETED:
+            self.verify(entry, snapshot)
+            return snapshot
+        if snapshot.status is not RunStatus.PENDING:
+            raise OrchestrationError(
+                "Run is not pending; explicit recovery is required."
+            )
+        run = Run.restore(snapshot)
+        run.start()
+        claimed = run.snapshot()
+        # CAS: if another worker has claimed this run, execute is never invoked.
+        self._states.update(snapshot, claimed)
+        try:
+            entry.initiative.execute(self._context(claimed))
+            self.verify(entry, claimed)
+        except Exception:
+            run.fail()
+            self._states.update(claimed, run.snapshot())
+            raise OrchestrationError(
+                "Initiative execution or validation failed."
+            ) from None
+        # Failure to commit completion must not trigger a second execution.
+        run.complete()
+        successor = run.snapshot()
+        self._states.update(claimed, successor)
+        return successor
+
+    def reconcile(
+        self,
+        entry: RegisteredInitiative,
+        snapshot: RunSnapshot,
+        *,
+        completed: bool,
+        confirmed_stopped: bool,
+    ) -> RunSnapshot:
+        if entry.spec.name != snapshot.initiative_name:
+            raise OrchestrationError("Run initiative identity differs.")
+        if not confirmed_stopped or snapshot.status is not RunStatus.RUNNING:
+            raise OrchestrationError(
+                "Recovery requires a confirmed stopped running worker."
+            )
+        run = Run.restore(snapshot)
+        if completed:
+            self.verify(entry, snapshot)
+            run.complete()
+        else:
+            run.fail()
+        successor = run.snapshot()
+        self._states.update(snapshot, successor)
+        return successor
+
+
+================================================================================
+ARCHIVO: src\centra\application\persistent_extraction.py
+================================================================================
+
+"""Coordinate verified extraction and atomic dataset publication."""
+
+import json
+from dataclasses import asdict
+
+from centra.application.ports.dataset_repository import DatasetRepository
+from centra.application.ports.extraction_strategy import ExtractionStrategy
+from centra.application.ports.query_executor import QueryExecutor
+from centra.domain.dataset import (
+    Checkpoint,
+    DatasetKey,
+    DatasetSnapshot,
+    PersistenceError,
+    digest,
+    plan_digest,
+)
+from centra.domain.entities.extraction_request import ExtractionRequest
+
+
+def request_fingerprint(request: ExtractionRequest) -> str:
+    """Return the stable request identity used by persisted checkpoints."""
+    return digest(json.dumps(asdict(request), sort_keys=True).encode("utf-8"))
+
+
+class PersistentExtraction:
+    """Reuse the approved strategy and executor contracts, with checkpoints."""
+
+    def __init__(self, executor: QueryExecutor, repository: DatasetRepository) -> None:
+        self._executor = executor
+        self._repository = repository
+
+    def execute(
+        self,
+        key: DatasetKey,
+        request: ExtractionRequest,
+        strategy: ExtractionStrategy,
+        *,
+        resume: bool = False,
+    ) -> DatasetSnapshot:
+        """Resume only against the same externally guaranteed source revision."""
+        fingerprints: list[str] = []
+        for planned in strategy.plan(request):
+            if len(fingerprints) >= 10_000:
+                raise PersistenceError("Extraction plan exceeds checkpoint limit.")
+            fingerprints.append(request_fingerprint(planned))
+        if not fingerprints:
+            raise PersistenceError("An empty extraction plan cannot be published.")
+        checkpoints: list[Checkpoint] = []
+        with self._repository.session(
+            key, plan_digest=plan_digest(fingerprints), resume=resume
+        ) as session:
+            for index, planned in enumerate(strategy.plan(request)):
+                fingerprint = request_fingerprint(planned)
+                if index >= len(fingerprints) or fingerprints[index] != fingerprint:
+                    raise PersistenceError("Extraction plan changed during execution.")
+                checkpoint = session.checkpoint(index, fingerprint)
+                if checkpoint is None:
+                    consumer = session.consumer(index)
+                    result = self._executor.execute(planned, consumer)
+                    checkpoint = session.seal(index, fingerprint, result.received_rows)
+                checkpoints.append(checkpoint)
+            if len(checkpoints) != len(fingerprints):
+                raise PersistenceError("Extraction plan ended prematurely.")
+            return session.publish(tuple(checkpoints))
+
+
+================================================================================
+ARCHIVO: src\centra\application\pipeline_orchestrator.py
+================================================================================
+
+"""Coordinate restartable, sequential pipelines with persistent run identities."""
+
+from uuid import UUID
+
+from centra.application.dependency_resolver import DependencyResolver
+from centra.application.initiative_registry import (
+    InitiativeRegistry,
+    RegisteredInitiative,
+)
+from centra.application.initiative_runner import InitiativeRunner
+from centra.application.ports.pipeline_repository import PipelineRepository
+from centra.domain.entities.run import Run
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.pipeline import (
+    OrchestrationError,
+    PipelinePlan,
+    PipelineStep,
+    validate_id,
+)
+
+
+class PipelineOrchestrator:
+    def __init__(
+        self, registry: InitiativeRegistry, repository: PipelineRepository
+    ) -> None:
+        self._registry = registry
+        self._repository = repository
+        self._resolver = DependencyResolver(registry)
+        self._runner = InitiativeRunner(repository)
+
+    def prepare(self, pipeline_id: UUID, roots: tuple[str, ...]) -> PipelinePlan:
+        validate_id(pipeline_id)
+        specs = self._resolver.resolve(roots)
+        existing = self._repository.load_plan(pipeline_id)
+        if existing is not None:
+            if tuple(step.spec for step in existing.steps) != specs:
+                raise OrchestrationError("Existing pipeline definition differs.")
+            return existing
+        initial = tuple(Run(spec.name).snapshot() for spec in specs)
+        plan = PipelinePlan(
+            pipeline_id,
+            tuple(
+                PipelineStep(spec, run.run_id)
+                for spec, run in zip(specs, initial, strict=True)
+            ),
+        )
+        self._repository.create_plan(plan, initial)
+        return plan
+
+    def _load(self, pipeline_id: UUID) -> PipelinePlan:
+        validate_id(pipeline_id)
+        plan = self._repository.load_plan(pipeline_id)
+        if plan is None:
+            raise OrchestrationError("Pipeline is not prepared.")
+        return plan
+
+    def _states(self, plan: PipelinePlan) -> tuple[RunSnapshot, ...]:
+        result: list[RunSnapshot] = []
+        blocked = False
+        for step in plan.steps:
+            snapshot = self._repository.load(step.run_id)
+            if snapshot is None or snapshot.initiative_name != step.spec.name:
+                raise OrchestrationError("Missing or inconsistent pipeline run state.")
+            if blocked and snapshot.status is not RunStatus.PENDING:
+                raise OrchestrationError("Pipeline run ordering is inconsistent.")
+            if snapshot.status is not RunStatus.COMPLETED:
+                blocked = True
+            result.append(snapshot)
+        return tuple(result)
+
+    def _entries(self, plan: PipelinePlan) -> tuple[RegisteredInitiative, ...]:
+        entries = tuple(self._registry.get(step.spec.name) for step in plan.steps)
+        if tuple(entry.spec for entry in entries) != tuple(
+            step.spec for step in plan.steps
+        ):
+            raise OrchestrationError(
+                "Registered initiative revision or dependencies changed."
+            )
+        return entries
+
+    def inspect(self, pipeline_id: UUID) -> tuple[RunSnapshot, ...]:
+        return self._states(self._load(pipeline_id))
+
+    def execute(self, pipeline_id: UUID) -> tuple[RunSnapshot, ...]:
+        plan = self._load(pipeline_id)
+        entries = self._entries(plan)
+        states = self._states(plan)
+        # No partial work if persisted state is missing or definitions have drifted.
+        return tuple(
+            self._runner.execute(entry, state)
+            for entry, state in zip(entries, states, strict=True)
+        )
+
+    def reconcile(
+        self,
+        pipeline_id: UUID,
+        run_id: UUID,
+        *,
+        completed: bool,
+        confirmed_stopped: bool,
+    ) -> RunSnapshot:
+        plan = self._load(pipeline_id)
+        entries = self._entries(plan)
+        states = self._states(plan)
+        for entry, state in zip(entries, states, strict=True):
+            if state.run_id == run_id:
+                return self._runner.reconcile(
+                    entry,
+                    state,
+                    completed=completed,
+                    confirmed_stopped=confirmed_stopped,
+                )
+            if state.status is not RunStatus.COMPLETED:
+                raise OrchestrationError("Earlier pipeline runs are not completed.")
+            self._runner.verify(entry, state)
+        raise OrchestrationError("Run does not belong to this pipeline.")
+
+
+================================================================================
+ARCHIVO: src\centra\application\run_context.py
+================================================================================
+
+"""Immutable execution context for CENTRA initiatives."""
+
+from dataclasses import dataclass
+from typing import Self
+from uuid import UUID
+
+from centra.domain.entities.run import Run
+
+
+@dataclass(frozen=True, slots=True)
+class RunContext:
+    """Provide execution identity to an initiative."""
+
+    run_id: UUID
+    initiative_name: str
+
+    @classmethod
+    def from_run(cls, run: Run) -> Self:
+        """Create an execution context from a domain run."""
+        return cls(
+            run_id=run.run_id,
+            initiative_name=run.initiative_name,
+        )
+
+
+================================================================================
+ARCHIVO: src\centra\application\scrm.py
+================================================================================
+
+"""Schema verification and selective SCRM batch strategies."""
+
+from collections.abc import Iterator
+
+from centra.application.ports.query_executor import (
+    ResultColumn,
+    ResultConsumer,
+    ResultFormat,
+)
+from centra.application.strategies.batch_manager import BatchManager
+from centra.domain.scrm import ScrmError
+from centra.domain.transformation import OutputColumn
+
+MAX_PARAMETER_BYTES = 1_000_000
+
+
+MAX_COLLABORATORS_PER_QUERY = 1500
+
+
+class SchemaConsumer:
+    def __init__(
+        self, target: ResultConsumer, expected: tuple[OutputColumn, ...]
+    ) -> None:
+        self._target = target
+        self._expected = expected
+
+    def begin(
+        self, columns: tuple[ResultColumn, ...], result_format: ResultFormat
+    ) -> None:
+        actual = tuple((c.name, c.type_text.upper().replace(" ", "")) for c in columns)
+        expected = tuple((c.name, c.sql_type) for c in self._expected)
+        if result_format is not ResultFormat.ARROW_STREAM or actual != expected:
+            raise ScrmError("SCRM requires the declared Arrow schema.")
+        self._target.begin(columns, result_format)
+
+    def consume_part(
+        self, chunk_index: int, part_index: int, blocks: Iterator[bytes]
+    ) -> None:
+        self._target.consume_part(chunk_index, part_index, blocks)
+
+    def finish(self) -> None:
+        self._target.finish()
+
+
+def request_strategy(ids: tuple[str, ...]) -> BatchManager:
+    return BatchManager(
+        ids, batch_size=max(1, len(ids)), max_parameter_bytes=MAX_PARAMETER_BYTES
+    )
+
+
+def collaborator_strategy(ids: tuple[str, ...]) -> BatchManager:
+    return BatchManager(
+        ids,
+        batch_size=MAX_COLLABORATORS_PER_QUERY,
+        max_parameter_bytes=MAX_PARAMETER_BYTES,
+    )
+
+
+================================================================================
+ARCHIVO: src\centra\application\transformation_engine.py
+================================================================================
+
+"""Publish only fully validated transformation outputs using Phase 03 storage."""
+
+from centra.application.ports.dataset_repository import DatasetRepository
+from centra.application.ports.sql_executor import SQLExecutor
+from centra.domain.dataset import DatasetKey, DatasetSnapshot, plan_digest
+from centra.domain.transformation import TransformationPlan
+
+
+class TransformationEngine:
+    def __init__(self, executor: SQLExecutor, repository: DatasetRepository) -> None:
+        self._executor = executor
+        self._repository = repository
+
+    def execute(
+        self, name: str, generation: str, plan: TransformationPlan
+    ) -> DatasetSnapshot:
+        fingerprint = plan.fingerprint
+        key = DatasetKey(name, generation, fingerprint)
+        # No automatic resume: a failed transformation requires a fresh generation
+        # or authorized cleanup. A stale provisional result is never published.
+        with self._repository.session(
+            key, plan_digest=plan_digest([fingerprint]), resume=False
+        ) as session:
+            rows = self._executor.execute(plan, session.consumer(0))
+            checkpoint = session.seal(0, fingerprint, rows)
+            return session.publish((checkpoint,))
+
+
+================================================================================
+ARCHIVO: src\centra\application\validation_engine.py
+================================================================================
+
+"""Evaluate bounded tabular controls before provisional output is sealed."""
+
+from collections.abc import Callable, Sequence
+
+from centra.domain.transformation import TransformationError, TransformationPlan
+
+
+class ValidationEngine:
+    def __init__(self, plan: TransformationPlan) -> None:
+        indices = {column.name: i for i, column in enumerate(plan.columns)}
+        self._width = len(indices)
+        self._rules = plan.rules
+        self._not_null = tuple(indices[name] for name in plan.rules.not_null)
+        self._true = tuple(indices[name] for name in plan.rules.require_true)
+        self._keys = tuple(
+            tuple(indices[name] for name in group) for group in plan.rules.unique
+        )
+        self._seen: list[set[tuple[object, ...]]] = [set() for _ in self._keys]
+        self.rows = 0
+
+    def accept(self, records: Sequence[Sequence[object]]) -> None:
+        for row in records:
+            if len(row) != self._width:
+                raise TransformationError("Unexpected output row width.")
+            self._accept_values(row.__getitem__)
+
+    def accept_columns(
+        self, rows: int, column: Callable[[int], Sequence[object]]
+    ) -> None:
+        """Validate only columns referenced by the rules of a typed batch."""
+        indices = set(self._not_null) | set(self._true)
+        indices.update(index for group in self._keys for index in group)
+        values = {index: column(index) for index in indices}
+        if any(len(data) != rows for data in values.values()):
+            raise TransformationError("Unexpected output column length.")
+        for offset in range(rows):
+            row = {index: data[offset] for index, data in values.items()}
+            self._accept_values(row.__getitem__)
+
+    def _accept_values(self, value_at: Callable[[int], object]) -> None:
+        if self.rows >= self._rules.max_rows:
+            raise TransformationError("Output row limit exceeded.")
+        if any(value_at(index) is None for index in self._not_null):
+            raise TransformationError("Required value is null.")
+        if any(value_at(index) is not True for index in self._true):
+            raise TransformationError("Business rule failed.")
+        for indices, seen in zip(self._keys, self._seen, strict=True):
+            key = tuple(value_at(index) for index in indices)
+            if any(value is None for value in key):
+                raise TransformationError("Unique key contains null.")
+            if key in seen:
+                raise TransformationError("Duplicate output key.")
+            seen.add(key)
+        self.rows += 1
+
+    def finish(self) -> None:
+        if self.rows < self._rules.min_rows:
+            raise TransformationError("Minimum output row count not met.")
+
+
+================================================================================
+ARCHIVO: src\centra\application\__init__.py
+================================================================================
+
+"""Application layer for CENTRA."""
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\dataset_repository.py
+================================================================================
+
+"""Define persistence contracts without exposing a storage technology."""
+
+from contextlib import AbstractContextManager
+from typing import Protocol
+
+from centra.application.ports.query_executor import ResultConsumer
+from centra.domain.dataset import Checkpoint, DatasetKey, DatasetSnapshot
+
+
+class DatasetSession(Protocol):
+    def checkpoint(self, index: int, request_digest: str) -> Checkpoint | None: ...
+
+    def consumer(self, index: int) -> ResultConsumer: ...
+
+    def seal(self, index: int, request_digest: str, rows: int) -> Checkpoint: ...
+
+    def publish(self, checkpoints: tuple[Checkpoint, ...]) -> DatasetSnapshot: ...
+
+
+class DatasetRepository(Protocol):
+    def session(
+        self, key: DatasetKey, *, plan_digest: str, resume: bool
+    ) -> AbstractContextManager[DatasetSession]: ...
+
+    def lookup(
+        self, key: DatasetKey, max_age_seconds: int
+    ) -> DatasetSnapshot | None: ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\extraction_strategy.py
+================================================================================
+
+"""Define the contract for planning extraction queries."""
+
+from collections.abc import Iterator
+from enum import StrEnum
+from typing import Protocol
+
+from centra.domain.entities.extraction_request import ExtractionRequest
+
+
+class ExtractionMode(StrEnum):
+    """Identify planned extraction modes, not their implementation availability."""
+
+    DIRECT = "DIRECT"
+    BATCH = "BATCH"
+    PERIOD = "PERIOD"
+    INCREMENTAL = "INCREMENTAL"
+    HYBRID = "HYBRID"
+
+
+class ExtractionStrategy(Protocol):
+    """Plan ordered requests without performing remote execution or delivery."""
+
+    @property
+    def mode(self) -> ExtractionMode:
+        """Identify the strategy's extraction mode."""
+        ...
+
+    def plan(self, request: ExtractionRequest) -> Iterator[ExtractionRequest]:
+        """Yield complete requests in deterministic order for fixed inputs.
+
+        DIRECT yields the original request exactly once. Other strategies may
+        use explicitly supplied inputs to derive requests. An empty plan is
+        allowed only when there is explicitly no work, not on planning failure.
+        Raise ExtractionError for operational planning failures, including
+        failures detected during iteration. Do not silently drop requests.
+        Planning must not perform remote I/O or acquire delivery resources.
+        The caller owns execution, iteration and provisional result handling.
+        Keep all outputs provisional until the plan is exhausted successfully.
+        """
+        ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\initiative.py
+================================================================================
+
+"""Execution contract for CENTRA initiatives."""
+
+from typing import Protocol
+
+from centra.application.run_context import RunContext
+
+
+class Initiative(Protocol):
+    """Define the execution contract for a CENTRA initiative."""
+
+    @property
+    def name(self) -> str:
+        """Return the initiative name."""
+        ...
+
+    def execute(self, context: RunContext) -> None:
+        """Execute the initiative within the provided run context."""
+        ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\pipeline_repository.py
+================================================================================
+
+"""Persist a pipeline plan and all initial run states in one transaction."""
+
+from typing import Protocol
+from uuid import UUID
+
+from centra.application.ports.state_repository import StateRepository
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.pipeline import PipelinePlan
+
+
+class PipelineRepository(StateRepository, Protocol):
+    def create_plan(
+        self, plan: PipelinePlan, initial: tuple[RunSnapshot, ...]
+    ) -> None: ...
+
+    def load_plan(self, pipeline_id: UUID) -> PipelinePlan | None: ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\query_executor.py
+================================================================================
+
+"""Define the provider-independent query execution and delivery contracts."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Protocol
+
+from centra.domain.entities.extraction_request import ExtractionRequest
+from centra.domain.entities.extraction_result import ExtractionResult
+
+
+class ResultFormat(StrEnum):
+    """Supported result encodings, independent of the transport provider.
+
+    CSV uses UTF-8 and includes a header only in the first delivered part.
+    JSON_ARRAY and ARROW_STREAM parts are independently decodable units.
+    The ordered schema is authoritative even if no parts are delivered.
+    """
+
+    CSV = "CSV"
+    JSON_ARRAY = "JSON_ARRAY"
+    ARROW_STREAM = "ARROW_STREAM"
+
+
+@dataclass(frozen=True, slots=True)
+class ResultColumn:
+    """Describe a column in the schema validated by the executor."""
+
+    name: str = field(repr=False)
+    type_text: str = field(repr=False)
+
+
+class ResultConsumer(Protocol):
+    """Receive provisional result data during a single synchronous execution.
+
+    The caller owns the consumer and must discard provisional output on failure.
+    Publication is allowed only after successful execution and further required
+    persistence checks. Neither begin nor finish may publish final output.
+    """
+
+    def begin(
+        self, columns: tuple[ResultColumn, ...], result_format: ResultFormat
+    ) -> None:
+        """Receive the ordered schema and encoding once, even for empty results."""
+        ...
+
+    def consume_part(
+        self, chunk_index: int, part_index: int, blocks: Iterator[bytes]
+    ) -> None:
+        """Drain a borrowed byte iterator synchronously, without retaining it.
+
+        Zero-based chunk and part indices identify ordered delivery units.
+        Block boundaries carry no record or encoding semantics. The executor
+        owns the iterator and resources and must reject incomplete consumption.
+        """
+        ...
+
+    def finish(self) -> None:
+        """Finalize provisional output after validation, without publishing it."""
+        ...
+
+
+class QueryExecutor(Protocol):
+    """Execute queries without exposing provider-specific implementation types."""
+
+    def execute(
+        self, request: ExtractionRequest, consumer: ResultConsumer
+    ) -> ExtractionResult:
+        """Deliver all parts and return metrics only after successful finish.
+
+        Call begin once, deliver parts in order, validate complete recovery,
+        then call finish once. Do not return success on any failure. Raise
+        QueryExecutionError for execution or recovery failures and
+        ResultDeliveryError for consumer failures. Do not replay delivered
+        parts automatically. Failures raised by the source iterator remain
+        recovery failures, not consumer failures. Release owned resources
+        even on failure.
+        """
+        ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\sql_executor.py
+================================================================================
+
+"""Port for validated local SQL transformation of approved sources."""
+
+from typing import Protocol
+
+from centra.application.ports.query_executor import ResultConsumer
+from centra.domain.transformation import TransformationPlan
+
+
+class SQLExecutor(Protocol):
+    def execute(self, plan: TransformationPlan, consumer: ResultConsumer) -> int:
+        """Return verified rows only after all controls and consumer.finish succeed."""
+        ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\state_repository.py
+================================================================================
+
+"""Define the transactional execution-state persistence contract."""
+
+from typing import Protocol
+from uuid import UUID
+
+from centra.domain.entities.run_snapshot import RunSnapshot
+
+
+class StateRepository(Protocol):
+    """Persist one execution lifecycle with optimistic concurrency control."""
+
+    def create(self, snapshot: RunSnapshot) -> None:
+        """Insert a new pending run; reject duplicate identities."""
+        ...
+
+    def load(self, run_id: UUID) -> RunSnapshot | None:
+        """Read the last committed state; return None only if absent."""
+        ...
+
+    def update(self, expected: RunSnapshot, successor: RunSnapshot) -> None:
+        """Commit a legal transition only if the expected state still matches."""
+        ...
+
+
+================================================================================
+ARCHIVO: src\centra\application\ports\__init__.py
+================================================================================
+
+"""Applications ports for CENTRA"""
+
+
+================================================================================
+ARCHIVO: src\centra\application\strategies\batch_manager.py
+================================================================================
+
+"""Plan bounded, parameterized batches from explicitly supplied identifiers."""
+
+import json
+import re
+from collections.abc import Iterator, Sequence
+
+from centra.application.exceptions import ExtractionError
+from centra.application.ports.extraction_strategy import ExtractionMode
+from centra.domain.entities.extraction_request import ExtractionRequest
+from centra.domain.entities.query_parameter import QueryParameter
+
+
+class BatchManager:
+    """Plan batches without changing SQL or interpolating business values.
+
+    The caller provides a stable sequence of unique, textual identifiers and
+    SQL that explicitly consumes the configured JSON string parameter.
+    """
+
+    def __init__(
+        self,
+        identifiers: Sequence[str],
+        *,
+        batch_size: int = 5000,
+        parameter_name: str = "batch_ids",
+        max_parameter_bytes: int = 1_048_576,
+    ) -> None:
+        if isinstance(identifiers, (str, bytes)):
+            raise ExtractionError("Expected a sequence of identifiers.")
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ExtractionError("Batch size must be a positive integer.")
+        if type(max_parameter_bytes) is not int or max_parameter_bytes < 2:
+            raise ExtractionError("Parameter byte limit must be at least two.")
+        if (
+            not isinstance(parameter_name, str)
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parameter_name) is None
+        ):
+            raise ExtractionError("Batch parameter name is invalid.")
+        self._identifiers = identifiers
+        self._size = batch_size
+        self._name = parameter_name
+        self._max_bytes = max_parameter_bytes
+
+    @property
+    def mode(self) -> ExtractionMode:
+        """Identify the batch planning strategy."""
+        return ExtractionMode.BATCH
+
+    def plan(self, request: ExtractionRequest) -> Iterator[ExtractionRequest]:
+        """Yield requests in order; reject duplicate or invalid identifiers."""
+        if any(parameter.name == self._name for parameter in request.parameters):
+            raise ExtractionError(
+                "Batch parameter conflicts with an existing parameter."
+            )
+        seen: set[str] = set()
+        encoded: list[str] = []
+        size = 2
+        for identifier in self._identifiers:
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ExtractionError("Batch identifier must be nonblank text.")
+            if identifier in seen:
+                raise ExtractionError("Duplicate batch identifier.")
+            seen.add(identifier)
+            item = json.dumps(identifier, ensure_ascii=True, separators=(",", ":"))
+            item_size = len(item)
+            if item_size + 2 > self._max_bytes:
+                raise ExtractionError(
+                    "An identifier exceeds the batch parameter limit."
+                )
+            if encoded and (
+                len(encoded) == self._size or size + 1 + item_size > self._max_bytes
+            ):
+                yield self._request(request, encoded)
+                encoded = []
+                size = 2
+            size += item_size + bool(encoded)
+            encoded.append(item)
+        if encoded:
+            yield self._request(request, encoded)
+
+    def _request(
+        self, request: ExtractionRequest, encoded: list[str]
+    ) -> ExtractionRequest:
+        parameter = QueryParameter(self._name, "[" + ",".join(encoded) + "]", "STRING")
+        return ExtractionRequest(request.statement, (*request.parameters, parameter))
+
+
+================================================================================
+ARCHIVO: src\centra\application\strategies\direct_strategy.py
+================================================================================
+
+"""Plan direct SQL extraction without performing remote I/O."""
+
+from collections.abc import Iterator
+
+from centra.application.ports.extraction_strategy import ExtractionMode
+from centra.domain.entities.extraction_request import ExtractionRequest
+
+
+class DirectStrategy:
+    """Yield the original request exactly once."""
+
+    @property
+    def mode(self) -> ExtractionMode:
+        """Identify the direct extraction strategy."""
+        return ExtractionMode.DIRECT
+
+    def plan(self, request: ExtractionRequest) -> Iterator[ExtractionRequest]:
+        """Preserve SQL and parameters without modification."""
+        yield request
+
+
+================================================================================
+ARCHIVO: src\centra\application\strategies\__init__.py
+================================================================================
+
+"""Application extraction planning strategies."""
