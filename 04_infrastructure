@@ -1,0 +1,4012 @@
+================================================================================
+ARCHIVO: src\centra\infrastructure\__init__.py
+================================================================================
+
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\configuration\errors.py
+================================================================================
+
+"""Configuration exceptions for CENTRA."""
+
+
+class ConfigurationError(Exception):
+    """Raised when CENTRA configuration cannot be loaded or is invalid."""
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\configuration\loader.py
+================================================================================
+
+"""Load and validate the CENTRA global configuration from YAML."""
+
+from collections.abc import Hashable
+from pathlib import Path
+from typing import Any, cast
+
+import yaml
+from yaml.events import (
+    AliasEvent,
+    MappingEndEvent,
+    MappingStartEvent,
+    SequenceEndEvent,
+    SequenceStartEvent,
+)
+from yaml.nodes import MappingNode, Node
+
+from centra.application.ports.query_executor import ResultFormat
+from centra.infrastructure.configuration.errors import ConfigurationError
+from centra.infrastructure.configuration.settings import (
+    DuckDBSettings,
+    LoggingSettings,
+    Settings,
+    WorkspaceSettings,
+)
+from centra.infrastructure.databricks.settings import DatabricksSettings
+
+_MAX_CONFIG_BYTES = 64 * 1024
+_MAX_YAML_DEPTH = 16
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safely construct YAML mappings without duplicate keys."""
+
+    def construct_mapping(
+        self,
+        node: Node,
+        deep: bool = False,
+    ) -> dict[Hashable, Any]:
+        """Construct a mapping with unique string keys."""
+        if not isinstance(node, MappingNode):
+            raise ConfigurationError("Expected a YAML mapping.")
+        mapping: dict[Hashable, Any] = {}
+        for key_node, value_node in node.value:
+            key: object = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str):
+                raise ConfigurationError("Configuration keys must be strings.")
+            if key in mapping:
+                raise ConfigurationError("Duplicate configuration key detected.")
+            value: object = self.construct_object(value_node, deep=deep)
+            mapping[key] = value
+        return mapping
+
+
+def _validate_yaml_structure(content: str) -> None:
+    """Reject YAML aliases and excessive collection nesting."""
+    depth = 0
+    for event in yaml.parse(content, Loader=yaml.SafeLoader):
+        if isinstance(event, AliasEvent):
+            raise ConfigurationError(
+                "Invalid YAML configuration: aliases are not supported."
+            )
+        if isinstance(event, (MappingStartEvent, SequenceStartEvent)):
+            depth += 1
+            if depth > _MAX_YAML_DEPTH:
+                raise ConfigurationError(
+                    "Invalid YAML configuration: maximum nesting depth exceeded."
+                )
+        elif isinstance(event, (MappingEndEvent, SequenceEndEvent)):
+            depth -= 1
+
+
+def load_settings(path: Path) -> Settings:
+    """Load global settings from a YAML configuration file."""
+    try:
+        with path.open("rb") as stream:
+            raw_content = stream.read(_MAX_CONFIG_BYTES + 1)
+        if len(raw_content) > _MAX_CONFIG_BYTES:
+            raise ConfigurationError("Configuration file exceeds maximum allowed size.")
+        content = raw_content.decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ConfigurationError("Unable to read configuration file.") from error
+    try:
+        _validate_yaml_structure(content)
+        data: object = yaml.load(
+            content,
+            Loader=_UniqueKeySafeLoader,
+        )
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as error:
+        raise ConfigurationError("Invalid YAML configuration.") from error
+    configuration = _require_mapping(data, "configuration")
+    _reject_unknown_keys(
+        configuration,
+        {"workspace", "logging", "databricks", "planchon", "duckdb"},
+        "configuration",
+    )
+    workspace = _load_workspace(configuration)
+    databricks = (
+        _load_databricks(configuration["databricks"])
+        if "databricks" in configuration
+        else None
+    )
+    planchon = _require_mapping(configuration.get("planchon", {}), "planchon")
+    _reject_unknown_keys(planchon, {"single_query"}, "planchon")
+    single_query = cast(bool, planchon.get("single_query", False))
+    duckdb = _require_mapping(configuration.get("duckdb", {}), "duckdb")
+    _reject_unknown_keys(duckdb, {"memory_mb", "threads", "temp_gb"}, "duckdb")
+    local = DuckDBSettings(
+        memory_mb=cast(int, duckdb.get("memory_mb", 1024)),
+        threads=cast(int, duckdb.get("threads", 2)),
+        temp_gb=cast(int, duckdb.get("temp_gb", 8)),
+    )
+    if "logging" not in configuration:
+        return Settings(
+            workspace=workspace,
+            databricks=databricks,
+            planchon_single_query=single_query,
+            duckdb=local,
+        )
+    logging = _load_logging(configuration["logging"])
+    return Settings(
+        workspace=workspace,
+        logging=logging,
+        databricks=databricks,
+        planchon_single_query=single_query,
+        duckdb=local,
+    )
+
+
+def _require_mapping(
+    value: object,
+    section: str,
+) -> dict[str, object]:
+    """Require a configuration section to be a mapping."""
+    if not isinstance(value, dict):
+        raise ConfigurationError(f"{section} must be a mapping.")
+    return cast(dict[str, object], value)
+
+
+def _reject_unknown_keys(
+    mapping: dict[str, object],
+    allowed: set[str],
+    section: str,
+) -> None:
+    """Reject parameters that are not part of the configuration schema."""
+    if mapping.keys() - allowed:
+        raise ConfigurationError(f"Unknown keys in {section}.")
+
+
+def _load_workspace(
+    configuration: dict[str, object],
+) -> WorkspaceSettings:
+    """Convert workspace configuration into its typed model."""
+    if "workspace" not in configuration:
+        raise ConfigurationError("Missing required section: workspace.")
+    workspace = _require_mapping(
+        configuration["workspace"],
+        "workspace",
+    )
+    _reject_unknown_keys(
+        workspace,
+        {"root"},
+        "workspace",
+    )
+    if "root" not in workspace:
+        raise ConfigurationError("Missing required parameter: workspace.root.")
+    root = workspace["root"]
+    if not isinstance(root, str):
+        raise ConfigurationError("workspace.root must be a string.")
+    return WorkspaceSettings(root=Path(root))
+
+
+def _load_logging(value: object) -> LoggingSettings:
+    """Convert logging configuration into its typed model."""
+    logging = _require_mapping(value, "logging")
+    _reject_unknown_keys(
+        logging,
+        {
+            "level",
+            "console_enabled",
+            "file_enabled",
+            "max_bytes",
+            "backup_count",
+        },
+        "logging",
+    )
+    defaults = LoggingSettings()
+    level = logging.get("level", defaults.level)
+    console_enabled = logging.get(
+        "console_enabled",
+        defaults.console_enabled,
+    )
+    file_enabled = logging.get(
+        "file_enabled",
+        defaults.file_enabled,
+    )
+    max_bytes = logging.get("max_bytes", defaults.max_bytes)
+    backup_count = logging.get(
+        "backup_count",
+        defaults.backup_count,
+    )
+    if not isinstance(level, str):
+        raise ConfigurationError("logging.level must be a string.")
+    if not isinstance(console_enabled, bool):
+        raise ConfigurationError("logging.console_enabled must be a boolean.")
+    if not isinstance(file_enabled, bool):
+        raise ConfigurationError("logging.file_enabled must be a boolean.")
+    if not isinstance(max_bytes, int):
+        raise ConfigurationError("logging.max_bytes must be an integer.")
+    if not isinstance(backup_count, int):
+        raise ConfigurationError("logging.backup_count must be an integer.")
+    return LoggingSettings(
+        level=level,
+        console_enabled=console_enabled,
+        file_enabled=file_enabled,
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+    )
+
+
+def _load_databricks(value: object) -> DatabricksSettings:
+    """Map YAML to the existing non-secret Databricks configuration contract."""
+    section = _require_mapping(value, "databricks")
+    _reject_unknown_keys(
+        section,
+        {
+            "host",
+            "warehouse_id",
+            "token",
+            "external_download_hosts",
+            "max_result_rows",
+            "max_result_bytes",
+            "result_format",
+            "wait_timeout_seconds",
+            "poll_interval_seconds",
+            "connect_timeout_seconds",
+            "api_read_timeout_seconds",
+            "external_read_timeout_seconds",
+            "execution_deadline_seconds",
+            "recovery_deadline_seconds",
+            "read_block_bytes",
+            "max_attempts",
+        },
+        "databricks",
+    )
+    automatic = "external_download_hosts" not in section
+    hosts = section.get("external_download_hosts", [])
+    if not isinstance(hosts, list):
+        raise ConfigurationError("databricks.external_download_hosts must be a list.")
+    try:
+        result_format = ResultFormat(
+            cast(str, section.get("result_format", "ARROW_STREAM"))
+        )
+    except ValueError:
+        raise ConfigurationError("databricks.result_format is invalid.") from None
+    # The existing model validates every field, including types and bounds.
+    return DatabricksSettings(
+        host=cast(str, section.get("host")),
+        warehouse_id=cast(str, section.get("warehouse_id")),
+        external_download_hosts=tuple(cast(list[str], hosts)),
+        max_result_rows=cast(int, section.get("max_result_rows", 100_000)),
+        max_result_bytes=cast(int, section.get("max_result_bytes", 64 * 1024 * 1024)),
+        result_format=result_format,
+        wait_timeout_seconds=cast(int, section.get("wait_timeout_seconds", 10)),
+        poll_interval_seconds=cast(int, section.get("poll_interval_seconds", 3)),
+        connect_timeout_seconds=cast(int, section.get("connect_timeout_seconds", 10)),
+        api_read_timeout_seconds=cast(int, section.get("api_read_timeout_seconds", 30)),
+        external_read_timeout_seconds=cast(
+            int, section.get("external_read_timeout_seconds", 120)
+        ),
+        execution_deadline_seconds=cast(
+            int, section.get("execution_deadline_seconds", 900)
+        ),
+        recovery_deadline_seconds=cast(
+            int, section.get("recovery_deadline_seconds", 900)
+        ),
+        read_block_bytes=cast(int, section.get("read_block_bytes", 65_536)),
+        max_attempts=cast(int, section.get("max_attempts", 3)),
+        automatic_external_links=automatic,
+        token=cast(str | None, section.get("token")),
+    )
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\configuration\settings.py
+================================================================================
+
+"""Typed global configuration models for CENTRA."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from centra.infrastructure.configuration.errors import ConfigurationError
+from centra.infrastructure.databricks.settings import DatabricksSettings
+
+
+def _protected_code_root() -> Path:
+    """Return the source project or installed package directory."""
+    package_root = Path(__file__).resolve().parents[2]
+    source_directory = package_root.parent
+    project_root = source_directory.parent
+    if source_directory.name == "src" and (project_root / "pyproject.toml").is_file():
+        return project_root
+    return package_root
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSettings:
+    """Define the root and derived paths of the operational workspace."""
+
+    root: Path
+
+    def __post_init__(self) -> None:
+        """Validate the workspace root."""
+        if not isinstance(self.root, Path):
+            raise ConfigurationError("Workspace root must be a Path.")
+        if not self.root.is_absolute():
+            raise ConfigurationError("Workspace root must be an absolute path.")
+        try:
+            workspace_root = self.root.resolve()
+            protected_root = _protected_code_root()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ConfigurationError(
+                "Unable to resolve workspace or code directory."
+            ) from error
+        if workspace_root.is_relative_to(
+            protected_root
+        ) or protected_root.is_relative_to(workspace_root):
+            raise ConfigurationError(
+                "Workspace root must be separate from the code directory."
+            )
+
+    @property
+    def inputs(self) -> Path:
+        """Return the input files directory."""
+        return self.root / "inputs"
+
+    @property
+    def cache(self) -> Path:
+        """Return the cache directory."""
+        return self.root / "cache"
+
+    @property
+    def staging(self) -> Path:
+        """Return the intermediate processing directory."""
+        return self.root / "staging"
+
+    @property
+    def database(self) -> Path:
+        """Return the local database directory."""
+        return self.root / "database"
+
+    @property
+    def exports(self) -> Path:
+        """Return the exported files directory."""
+        return self.root / "exports"
+
+    @property
+    def state(self) -> Path:
+        """Return the execution state directory."""
+        return self.root / "state"
+
+    @property
+    def logs(self) -> Path:
+        """Return the execution logs directory."""
+        return self.root / "logs"
+
+
+@dataclass(frozen=True, slots=True)
+class LoggingSettings:
+    """Define the global logging configuration."""
+
+    level: str = "INFO"
+    console_enabled: bool = True
+    file_enabled: bool = False
+    max_bytes: int = 5 * 1024 * 1024
+    backup_count: int = 3
+
+    def __post_init__(self) -> None:
+        """Validate and normalize the logging configuration."""
+        if not isinstance(self.level, str):
+            raise ConfigurationError("Logging level must be a string.")
+        normalized_level = self.level.strip().upper()
+        if normalized_level not in (
+            "DEBUG",
+            "INFO",
+            "WARNING",
+            "ERROR",
+            "CRITICAL",
+        ):
+            raise ConfigurationError("Invalid logging level.")
+        if not isinstance(self.console_enabled, bool):
+            raise ConfigurationError("Console logging flag must be a boolean.")
+        if not isinstance(self.file_enabled, bool):
+            raise ConfigurationError("File logging flag must be a boolean.")
+        if not self.console_enabled and not self.file_enabled:
+            raise ConfigurationError("At least one logging output must be enabled.")
+        if type(self.max_bytes) is not int or self.max_bytes <= 0:
+            raise ConfigurationError("Logging max_bytes must be a positive integer.")
+        if type(self.backup_count) is not int or self.backup_count <= 0:
+            raise ConfigurationError("Logging backup_count must be a positive integer.")
+        object.__setattr__(self, "level", normalized_level)
+
+
+@dataclass(frozen=True, slots=True)
+class DuckDBSettings:
+    memory_mb: int = 1024
+    threads: int = 2
+    temp_gb: int = 8
+
+    def __post_init__(self) -> None:
+        for value, low, high in (
+            (self.memory_mb, 512, 8192),
+            (self.threads, 1, 8),
+            (self.temp_gb, 1, 64),
+        ):
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigurationError("DuckDB settings are out of bounds.")
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Represent the global configuration of CENTRA."""
+
+    workspace: WorkspaceSettings
+    logging: LoggingSettings = field(default_factory=LoggingSettings)
+    databricks: DatabricksSettings | None = None
+    planchon_single_query: bool = False
+    duckdb: DuckDBSettings = field(default_factory=DuckDBSettings)
+
+    def __post_init__(self) -> None:
+        """Validate the configuration components."""
+        if not isinstance(self.workspace, WorkspaceSettings):
+            raise ConfigurationError(
+                "Workspace settings must be a WorkspaceSettings instance."
+            )
+        if not isinstance(self.logging, LoggingSettings):
+            raise ConfigurationError(
+                "Logging settings must be a LoggingSettings instance."
+            )
+        if self.databricks is not None and not isinstance(
+            self.databricks, DatabricksSettings
+        ):
+            raise ConfigurationError("Databricks settings are invalid.")
+        if type(self.planchon_single_query) is not bool:
+            raise ConfigurationError("PLANCHON single_query must be boolean.")
+
+        if not isinstance(self.duckdb, DuckDBSettings):
+            raise ConfigurationError("DuckDB settings are invalid.")
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\configuration\__init__.py
+================================================================================
+
+"""Configuration infrastructure for CENTRA."""
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\auth.py
+================================================================================
+
+"""Define injectable access token providers for Databricks API requests."""
+
+import re
+from collections.abc import Callable
+from typing import Protocol
+
+from centra.infrastructure.databricks.errors import AuthenticationError
+
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+
+class TokenProvider(Protocol):
+    """Supply an access token for the configured, authorized workspace."""
+
+    def get_token(self) -> str:
+        """Return a bare token, without the Authorization scheme prefix."""
+        ...
+
+
+def validate_bearer_token(token: object) -> str:
+    """Validate bearer syntax without changing or authenticating the token."""
+    if not isinstance(token, str) or _BEARER_TOKEN.fullmatch(token) is None:
+        raise AuthenticationError("Access token has invalid syntax.")
+    return token
+
+
+class CallableTokenProvider:
+    """Delegate acquisition to an explicitly injected, authorized source."""
+
+    def __init__(self, source: Callable[[], str]) -> None:
+        self._source = source
+
+    def get_token(self) -> str:
+        """Request a fresh value from the source without caching or logging it."""
+        try:
+            token = self._source()
+        except Exception:
+            raise AuthenticationError("Access token acquisition failed.") from None
+        return validate_bearer_token(token)
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\chunk_reader.py
+================================================================================
+
+"""Recover external result chunks in manifest order."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from time import monotonic
+from typing import TYPE_CHECKING, cast
+
+from centra.infrastructure.databricks.external_downloader import check_deadline
+from centra.infrastructure.databricks.manifest import Chunk, Manifest
+from centra.infrastructure.databricks.response_parser import validate_statement_id
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterator, Mapping
+
+    from centra.infrastructure.databricks.external_downloader import ExternalDownloader
+    from centra.infrastructure.databricks.http_transport import HttpTransport
+    from centra.infrastructure.databricks.response_parser import StatementResponse
+    from centra.infrastructure.databricks.settings import DatabricksSettings
+
+
+class ChunkReadError(ValueError):
+    """Indicate invalid chunk response metadata."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkRecovery:
+    """Report verified bytes and declared rows, not decoded row counts."""
+
+    manifest: Manifest
+    bytes_received: int
+    chunks_received: int
+
+
+class ChunkReader:
+    """Coordinate metadata retrieval and provisional delivery of blocks."""
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        settings: DatabricksSettings,
+        downloader: ExternalDownloader,
+        *,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        self._transport = transport
+        self._settings = settings
+        self._downloader = downloader
+        self._clock = clock
+
+    def _fetch(
+        self, statement_id: str, index: int, deadline: float
+    ) -> Mapping[str, object]:
+        path = f"/api/2.0/sql/statements/{statement_id}/result/chunks/{index}"
+        with self._transport.api_request("GET", path, deadline=deadline) as response:
+            try:
+                payload: object = response.json()
+            except ValueError:
+                raise ChunkReadError("Invalid chunk JSON response.") from None
+        if not isinstance(payload, dict):
+            raise ChunkReadError("Invalid chunk response object.")
+        return cast("dict[str, object]", payload)
+
+    @staticmethod
+    def _url(result: Mapping[str, object], expected: Chunk) -> str:
+        links = result.get("external_links")
+        if not isinstance(links, list) or not links:
+            raise ChunkReadError("Expected external links for this chunk.")
+        matches: list[dict[str, object]] = []
+        for item in links:
+            if not isinstance(item, dict):
+                raise ChunkReadError("Invalid external link metadata.")
+            if item.get("chunk_index") == expected.chunk_index:
+                matches.append(cast("dict[str, object]", item))
+        if len(matches) != 1:
+            raise ChunkReadError("Missing or duplicate requested chunk link.")
+        link = matches[0]
+        if Chunk.from_payload(link) != expected:
+            raise ChunkReadError("Chunk metadata does not match the manifest.")
+        url: object = link.get("external_link")
+        if not isinstance(url, str) or not url:
+            raise ChunkReadError("Missing external link.")
+        return url
+
+    def recover(
+        self,
+        snapshot: StatementResponse,
+        *,
+        deadline: float,
+        consume: Callable[[Chunk, bytes], None],
+    ) -> ChunkRecovery:
+        """Deliver provisional blocks; only return after all bytes are verified."""
+
+        def consume_part(chunk: Chunk, blocks: Iterator[bytes]) -> None:
+            for block in blocks:
+                consume(chunk, block)
+                check_deadline(deadline, self._clock)
+
+        return self.recover_parts(snapshot, deadline=deadline, consume=consume_part)
+
+    def recover_parts(
+        self,
+        snapshot: StatementResponse,
+        *,
+        deadline: float,
+        consume: Callable[[Chunk, Iterator[bytes]], None],
+    ) -> ChunkRecovery:
+        """Deliver one borrowed iterator per chunk, including empty chunks."""
+        check_deadline(deadline, self._clock)
+        identifier = validate_statement_id(snapshot.statement_id)
+        manifest = Manifest.from_response(
+            snapshot,
+            max_rows=self._settings.max_result_rows,
+            max_bytes=self._settings.max_result_bytes,
+            expected_format=self._settings.result_format.value,
+        )
+        received = 0
+        for chunk in manifest.chunks:
+            check_deadline(deadline, self._clock)
+            result = snapshot.result if chunk.chunk_index == 0 else None
+            if result is None:
+                result = self._fetch(identifier, chunk.chunk_index, deadline)
+            check_deadline(deadline, self._clock)
+            url = self._url(result, chunk)
+            with closing(
+                self._downloader.iter_blocks(
+                    url, expected_bytes=chunk.byte_count, deadline=deadline
+                )
+            ) as blocks:
+                self._deliver(chunk, blocks, consume)
+                received += chunk.byte_count
+        check_deadline(deadline, self._clock)
+        return ChunkRecovery(manifest, received, len(manifest.chunks))
+
+    @staticmethod
+    def _deliver(
+        chunk: Chunk,
+        blocks: Iterator[bytes],
+        consume: Callable[[Chunk, Iterator[bytes]], None],
+    ) -> None:
+        finished = False
+
+        def checked() -> Generator[bytes, None, None]:
+            nonlocal finished
+            yield from blocks
+            finished = True
+
+        with closing(checked()) as borrowed:
+            consume(chunk, borrowed)
+            if not finished:
+                raise ChunkReadError("Chunk iterator was not fully consumed.")
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\databricks_client.py
+================================================================================
+
+"""Statement API operations over the existing authenticated HTTP transport."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from centra.infrastructure.databricks.response_parser import (
+    ResponseParser,
+    StatementResponse,
+    StatementResponseError,
+    validate_statement_id,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from requests import Response
+
+    from centra.infrastructure.databricks.http_transport import HttpTransport, JsonValue
+    from centra.infrastructure.databricks.settings import DatabricksSettings
+
+
+_STATEMENTS_PATH = "/api/2.0/sql/statements"
+
+
+class DatabricksClient:
+    """Submit, inspect and request cancellation of a remote statement."""
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        settings: DatabricksSettings,
+        parser: ResponseParser,
+    ) -> None:
+        self._transport = transport
+        self._settings = settings
+        self._parser = parser
+
+    def _parse_response(self, response: Response) -> StatementResponse:
+        try:
+            payload: object = response.json()
+        except ValueError:
+            raise StatementResponseError("Invalid statement JSON response.") from None
+        return self._parser.parse(payload)
+
+    def submit(
+        self,
+        sql: str,
+        *,
+        deadline: float,
+        parameters: Sequence[Mapping[str, str | None]] = (),
+    ) -> StatementResponse:
+        """Submit SQL once; optional parameters use the API wire format."""
+        if not sql.strip():
+            raise ValueError("SQL statement must not be empty.")
+        payload: dict[str, JsonValue] = {
+            "statement": sql,
+            "warehouse_id": self._settings.warehouse_id,
+            "disposition": "EXTERNAL_LINKS",
+            "format": self._settings.result_format.value,
+            "on_wait_timeout": "CONTINUE",
+            "wait_timeout": f"{self._settings.wait_timeout_seconds}s",
+            "row_limit": self._settings.max_result_rows,
+            "byte_limit": self._settings.max_result_bytes,
+        }
+        if parameters:
+            encoded: list[JsonValue] = []
+            for parameter in parameters:
+                entry: dict[str, JsonValue] = dict(parameter)
+                encoded.append(entry)
+            payload["parameters"] = encoded
+        with self._transport.api_request(
+            "POST", _STATEMENTS_PATH, deadline=deadline, payload=payload
+        ) as response:
+            return self._parse_response(response)
+
+    def get(self, statement_id: str, *, deadline: float) -> StatementResponse:
+        """Fetch the current state, checking correlation with the request."""
+        identifier = validate_statement_id(statement_id)
+        with self._transport.api_request(
+            "GET", f"{_STATEMENTS_PATH}/{identifier}", deadline=deadline
+        ) as response:
+            snapshot = self._parse_response(response)
+        if snapshot.statement_id != identifier:
+            raise StatementResponseError("Statement identifier mismatch.")
+        return snapshot
+
+    def cancel(self, statement_id: str, *, deadline: float) -> None:
+        """Request cancellation once; a successful response is not confirmation."""
+        identifier = validate_statement_id(statement_id)
+        with self._transport.api_request(
+            "POST", f"{_STATEMENTS_PATH}/{identifier}/cancel", deadline=deadline
+        ):
+            pass
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\databricks_executor.py
+================================================================================
+
+"""Orchestrate one synchronous, validated Databricks extraction."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import replace
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from centra.application.exceptions import QueryExecutionError, ResultDeliveryError
+from centra.application.ports.query_executor import ResultColumn, ResultFormat
+from centra.domain.entities.extraction_result import ExtractionResult
+from centra.infrastructure.databricks.external_downloader import check_deadline
+from centra.infrastructure.databricks.manifest import Manifest
+from centra.infrastructure.databricks.result_decoder import ArrowDecoder, ResultDecoder
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from centra.application.ports.query_executor import ResultConsumer
+    from centra.domain.entities.extraction_request import ExtractionRequest
+    from centra.infrastructure.databricks.chunk_reader import ChunkReader
+    from centra.infrastructure.databricks.databricks_client import DatabricksClient
+    from centra.infrastructure.databricks.http_transport import HttpTransport
+    from centra.infrastructure.databricks.manifest import Chunk
+    from centra.infrastructure.databricks.settings import DatabricksSettings
+    from centra.infrastructure.databricks.statement_poller import StatementPoller
+
+
+class _Delivery:
+    """Track exhaustion and distinguish source failures from consumer failures."""
+
+    def __init__(self, source: Iterator[bytes]) -> None:
+        self._source = source
+        self.exhausted = False
+        self.failed = False
+
+    def __iter__(self) -> _Delivery:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._source)
+        except StopIteration:
+            self.exhausted = True
+            raise
+        except Exception:
+            self.failed = True
+            raise QueryExecutionError("Result recovery failed.") from None
+
+
+class DatabricksExecutor:
+    """Implement QueryExecutor over the approved statement and chunk adapters.
+
+    Dependencies must share one synchronous transport and monotonic clock.
+    The caller owns the consumer and any provisional output.
+    """
+
+    def __init__(
+        self,
+        settings: DatabricksSettings,
+        transport: HttpTransport,
+        client: DatabricksClient,
+        poller: StatementPoller,
+        reader: ChunkReader,
+        decoder: ResultDecoder,
+        *,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        self._settings = settings
+        self._transport = transport
+        self._client = client
+        self._poller = poller
+        self._reader = reader
+        self._decoder = decoder
+        self._clock = clock
+
+    def execute(
+        self, request: ExtractionRequest, consumer: ResultConsumer
+    ) -> ExtractionResult:
+        """Return metrics only after verified recovery and provisional finish."""
+        started = self._clock()
+        retry_start = self._transport.retry_count
+        try:
+            result_format = self._settings.result_format
+            if result_format not in (ResultFormat.CSV, ResultFormat.ARROW_STREAM):
+                raise QueryExecutionError("Only CSV and ARROW_STREAM are supported.")
+            arrow = (
+                ArrowDecoder() if result_format == ResultFormat.ARROW_STREAM else None
+            )
+            deadline = started + self._settings.execution_deadline_seconds
+            parameters: list[dict[str, str | None]] = []
+            for parameter in request.parameters:
+                entry = {"name": parameter.name, "value": parameter.value}
+                if parameter.sql_type is not None:
+                    entry["type"] = parameter.sql_type
+                parameters.append(entry)
+            initial = self._client.submit(
+                request.statement, deadline=deadline, parameters=parameters
+            )
+            check_deadline(deadline, self._clock)
+            snapshot = self._poller.wait(initial, deadline=deadline)
+            check_deadline(deadline, self._clock)
+            manifest = Manifest.from_response(
+                snapshot,
+                max_rows=self._settings.max_result_rows,
+                max_bytes=self._settings.max_result_bytes,
+                expected_format=result_format.value,
+            )
+            recovery_deadline = self._clock() + self._settings.recovery_deadline_seconds
+            columns = tuple(ResultColumn(c.name, c.type_text) for c in manifest.columns)
+            self._consumer_call(lambda: consumer.begin(columns, result_format))
+            received_rows = 0
+            names = tuple(column.name for column in columns)
+
+            def consume(chunk: Chunk, blocks: Iterator[bytes]) -> None:
+                nonlocal received_rows
+                # The decoder verifies actual row counts before exhaustion.
+                source = (
+                    self._decoder.iter_csv(chunk, names, blocks)
+                    if arrow is None
+                    else arrow.iter_arrow(chunk, names, blocks)
+                )
+                with closing(source) as decoded:
+                    delivery = _Delivery(decoded)
+                    try:
+                        consumer.consume_part(chunk.chunk_index, 0, delivery)
+                    except Exception:
+                        if delivery.failed:
+                            raise QueryExecutionError(
+                                "Result recovery failed."
+                            ) from None
+                        raise ResultDeliveryError(
+                            "Consumer rejected a result part."
+                        ) from None
+                    if delivery.failed:
+                        raise QueryExecutionError("Result recovery failed.")
+                    if not delivery.exhausted:
+                        raise ResultDeliveryError(
+                            "Consumer did not drain the result part."
+                        )
+                received_rows += chunk.row_count
+
+            report = self._reader.recover_parts(
+                snapshot, deadline=recovery_deadline, consume=consume
+            )
+            check_deadline(recovery_deadline, self._clock)
+            if (
+                report.manifest != manifest
+                or report.bytes_received != manifest.total_byte_count
+            ):
+                raise QueryExecutionError("Recovery metadata mismatch.")
+            # Validate all invariants before allowing finish, including metrics.
+            result = ExtractionResult(
+                expected_rows=manifest.total_row_count,
+                received_rows=received_rows,
+                expected_chunks=len(manifest.chunks),
+                received_chunks=report.chunks_received,
+                downloaded_bytes=report.bytes_received,
+                retry_count=self._transport.retry_count - retry_start,
+                elapsed_seconds=self._clock() - started,
+                truncated=False,
+            )
+            self._consumer_call(consumer.finish)
+            check_deadline(recovery_deadline, self._clock)
+            return replace(result, elapsed_seconds=self._clock() - started)
+        except (QueryExecutionError, ResultDeliveryError):
+            raise
+        except Exception:
+            raise QueryExecutionError("Databricks extraction failed.") from None
+
+    @staticmethod
+    def _consumer_call(operation: Callable[[], None]) -> None:
+        try:
+            operation()
+        except Exception:
+            raise ResultDeliveryError("Consumer operation failed.") from None
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\errors.py
+================================================================================
+
+"""Exceptions for the Databricks infrastructure adapter."""
+
+
+class DatabricksError(Exception):
+    """Base exception for Databricks integration failures."""
+
+
+class AuthenticationError(DatabricksError):
+    """Raised when a usable access token cannot be obtained."""
+
+
+class TransportError(DatabricksError):
+    """Raised when an HTTP exchange cannot be completed safely."""
+
+
+class TransportDeadlineError(TransportError):
+    """Raised when the HTTP operation exhausts its time budget."""
+
+
+class HttpStatusError(TransportError):
+    """Represent a rejected HTTP status without retaining response details."""
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"HTTP request returned status {status_code}.")
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\external_downloader.py
+================================================================================
+
+"""Stream external result bytes through the isolated HTTP channel."""
+
+from __future__ import annotations
+
+import math
+from time import monotonic
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
+
+    from centra.infrastructure.databricks.http_transport import HttpTransport
+    from centra.infrastructure.databricks.settings import DatabricksSettings
+
+
+class ExternalDownloadError(RuntimeError):
+    """Indicate an incomplete or unsafe external download."""
+
+
+class RecoveryDeadlineError(TimeoutError):
+    """Indicate expiration of the shared recovery budget."""
+
+
+def check_deadline(deadline: float, clock: Callable[[], float]) -> None:
+    """Reject invalid or expired absolute monotonic deadlines."""
+    if not math.isfinite(deadline) or clock() >= deadline:
+        raise RecoveryDeadlineError("Result recovery deadline expired or invalid.")
+
+
+class ExternalDownloader:
+    """Read bounded blocks without retrying an already started download."""
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        settings: DatabricksSettings,
+        *,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        self._transport = transport
+        self._settings = settings
+        self._clock = clock
+
+    def iter_blocks(
+        self, url: str, *, expected_bytes: int, deadline: float
+    ) -> Generator[bytes, None, None]:
+        """Yield provisional bytes; caller must exhaust or close the generator."""
+        check_deadline(deadline, self._clock)
+        if expected_bytes < 0 or expected_bytes > self._settings.max_result_bytes:
+            raise ExternalDownloadError("Invalid expected download size.")
+        try:
+            parts = urlsplit(url)
+            if (
+                parts.scheme != "https"
+                or not parts.hostname
+                or parts.username is not None
+                or parts.password is not None
+                or parts.fragment
+            ):
+                raise ExternalDownloadError("Invalid external destination.")
+        except ValueError:
+            raise ExternalDownloadError("Invalid external destination.") from None
+        received = 0
+        try:
+            with self._transport.external_request(url, deadline=deadline) as response:
+                check_deadline(deadline, self._clock)
+                if response.status_code != 200:
+                    raise ExternalDownloadError("Expected a complete HTTP response.")
+                if (
+                    response.headers.get("Content-Encoding", "identity").lower()
+                    != "identity"
+                ):
+                    raise ExternalDownloadError(
+                        "Encoded HTTP bodies are not supported."
+                    )
+                for raw_block in response.iter_content(
+                    chunk_size=self._settings.read_block_bytes
+                ):
+                    check_deadline(deadline, self._clock)
+                    block: object = raw_block
+                    if not isinstance(block, bytes):
+                        raise ExternalDownloadError("Invalid download block.")
+                    if not block:
+                        continue
+                    received += len(block)
+                    if (
+                        received > expected_bytes
+                        or len(block) > self._settings.read_block_bytes
+                    ):
+                        raise ExternalDownloadError("Download exceeds expected size.")
+                    yield block
+                check_deadline(deadline, self._clock)
+                if received != expected_bytes:
+                    raise ExternalDownloadError("Incomplete download.")
+            check_deadline(deadline, self._clock)
+        except (ExternalDownloadError, RecoveryDeadlineError):
+            raise
+        except Exception:
+            # Exceptions from HTTP libraries can contain the signed URL.
+            raise ExternalDownloadError("External download failed.") from None
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\http_transport.py
+================================================================================
+
+"""Open bounded HTTP exchanges without leaking workspace authorization."""
+
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+from requests import Request, Response
+from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException, Timeout
+
+from centra.infrastructure.databricks.auth import TokenProvider, validate_bearer_token
+from centra.infrastructure.databricks.errors import (
+    HttpStatusError,
+    TransportDeadlineError,
+    TransportError,
+)
+from centra.infrastructure.databricks.retry_policy import RetryPolicy
+from centra.infrastructure.databricks.settings import DatabricksSettings
+
+type JsonValue = (
+    str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
+)
+
+_STATEMENTS = "/api/2.0/sql/statements"
+_GET_PATH = re.compile(_STATEMENTS + r"/[A-Za-z0-9_-]+(?:/result/chunks/[0-9]+)?")
+_CANCEL_PATH = re.compile(_STATEMENTS + r"/[A-Za-z0-9_-]+/cancel")
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Normalize Retry-After; reject malformed values rather than retry early."""
+    if value is None:
+        return None
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return float(value)
+    try:
+        target = parsedate_to_datetime(value)
+        if target.tzinfo is None:
+            raise ValueError("Missing time zone.")
+        return max(0.0, (target - datetime.now(UTC)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        raise TransportError("Retry-After is invalid.") from None
+
+
+class HttpTransport:
+    """Open one response at a time; own the response and adapter resources.
+
+    Only authorized callers may perform real exchanges. The initial transport
+    uses direct HTTPS, not ambient proxy or credential configuration. Corporate
+    network routing and trust requirements must be approved before real use.
+    """
+
+    def __init__(self, settings: DatabricksSettings, tokens: TokenProvider) -> None:
+        self._settings = settings
+        self._tokens = tokens
+        self._retry = RetryPolicy(settings.max_attempts)
+        self._retry_count = 0
+
+    @property
+    def retry_count(self) -> int:
+        """Count repeated HTTP attempts on this synchronous transport."""
+        return self._retry_count
+
+    @contextmanager
+    def api_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        deadline: float,
+        payload: dict[str, JsonValue] | None = None,
+    ) -> Iterator[Response]:
+        """Open an approved statements endpoint using workspace authorization."""
+        if method == "GET":
+            allowed = _GET_PATH.fullmatch(path) is not None and payload is None
+        elif method == "POST":
+            allowed = path == _STATEMENTS or _CANCEL_PATH.fullmatch(path) is not None
+        else:
+            allowed = False
+        if not allowed:
+            raise TransportError("API method or path is not allowed.")
+        with self._open(
+            method, self._settings.host + path, deadline, payload, external=False
+        ) as response:
+            yield response
+
+    @contextmanager
+    def external_request(self, url: str, *, deadline: float) -> Iterator[Response]:
+        """Open a returned signed HTTPS URL without workspace credentials."""
+        if any(ord(char) <= 32 or ord(char) >= 127 for char in url) or "\\" in url:
+            raise TransportError("External URL is not allowed.")
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            raise TransportError("External URL is not allowed.") from None
+        if (
+            parts.scheme != "https"
+            or not self._settings.allows_external_host(parts.netloc)
+            or "#" in url
+            or not parts.path
+        ):
+            raise TransportError("External URL is not allowed.")
+        with self._open("GET", url, deadline, None, external=True) as response:
+            yield response
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        if not isfinite(deadline):
+            raise TransportError("Deadline must be finite.")
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TransportDeadlineError("HTTP time budget exhausted.")
+        return remaining
+
+    @contextmanager
+    def _open(
+        self,
+        method: str,
+        url: str,
+        deadline: float,
+        payload: dict[str, JsonValue] | None,
+        *,
+        external: bool,
+    ) -> Iterator[Response]:
+        # Use the public adapter directly: no session redirect handling, ambient
+        # netrc credentials, cookies, proxies or hidden adapter-level retries.
+        adapter = HTTPAdapter(max_retries=0)
+        try:
+            attempt = 1
+            while True:
+                self._remaining(deadline)
+                headers = {"Accept-Encoding": "identity"}
+                if not external:
+                    token = validate_bearer_token(self._tokens.get_token())
+                    headers["Authorization"] = "Bearer " + token
+                read_timeout = (
+                    self._settings.external_read_timeout_seconds
+                    if external
+                    else self._settings.api_read_timeout_seconds
+                )
+                remaining = self._remaining(deadline)
+                retry_after: float | None = None
+                status: int | None = None
+                try:
+                    prepared = Request(
+                        method, url, headers=headers, json=payload
+                    ).prepare()
+                    response = adapter.send(
+                        prepared,
+                        stream=True,
+                        timeout=(
+                            min(remaining, self._settings.connect_timeout_seconds),
+                            min(remaining, read_timeout),
+                        ),
+                        verify=True,
+                        proxies={},
+                    )
+                except Timeout:
+                    failure: TransportError = TransportError(
+                        "HTTP request timed out; remote outcome may be unknown."
+                    )
+                except RequestException:
+                    raise TransportError("HTTP request failed.") from None
+                else:
+                    try:
+                        self._remaining(deadline)
+                        status = response.status_code
+                        if status == 200:
+                            yield response
+                            return
+                        failure = HttpStatusError(status)
+                        # Only retry eligible GET responses. Do not parse error bodies.
+                        if method == "GET" and status in (429, 500, 502, 503, 504):
+                            retry_after = _retry_after(
+                                response.headers.get("Retry-After")
+                            )
+                    finally:
+                        response.close()
+                delay = self._retry.next_delay(
+                    method=method,
+                    attempt=attempt,
+                    remaining_seconds=self._remaining(deadline),
+                    replay_safe=True,
+                    transient_failure=True,
+                    status_code=status,
+                    retry_after_seconds=retry_after,
+                )
+                if delay is None:
+                    raise failure from None
+                sleep(delay)
+                attempt += 1
+                self._retry_count += 1
+        finally:
+            adapter.close()
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\manifest.py
+================================================================================
+
+"""Validate immutable metadata for external statement results."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from centra.infrastructure.databricks.response_parser import StatementResponse
+
+
+class ManifestError(ValueError):
+    """Indicate invalid, incomplete or disallowed result metadata."""
+
+
+def _object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ManifestError("Expected a metadata object.")
+    return cast("dict[str, object]", value)
+
+
+def _array(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise ManifestError("Expected a metadata array.")
+    return cast("list[object]", value)
+
+
+def _count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ManifestError("Invalid metadata count.")
+    return value
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError("Invalid column metadata.")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestColumn:
+    """Preserve column position, exact name and SQL type."""
+
+    position: int
+    name: str
+    type_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    """Describe the expected row range and serialized byte count."""
+
+    chunk_index: int
+    row_offset: int
+    row_count: int
+    byte_count: int
+
+    @classmethod
+    def from_payload(cls, payload: object) -> Chunk:
+        """Parse the common manifest and external link metadata."""
+        item = _object(payload)
+        return cls(
+            _count(item.get("chunk_index")),
+            _count(item.get("row_offset")),
+            _count(item.get("row_count")),
+            _count(item.get("byte_count")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Manifest:
+    """Describe a complete, non-truncated external statement result."""
+
+    columns: tuple[ManifestColumn, ...]
+    chunks: tuple[Chunk, ...]
+    total_row_count: int
+    total_byte_count: int
+
+    @classmethod
+    def from_response(
+        cls,
+        response: StatementResponse,
+        *,
+        max_rows: int,
+        max_bytes: int,
+        expected_format: str = "CSV",
+    ) -> Manifest:
+        """Validate successful state and metadata against local limits."""
+        if not response.state.has_available_result or response.manifest is None:
+            raise ManifestError("Result manifest is unavailable.")
+        return cls.parse(
+            response.manifest,
+            max_rows=max_rows,
+            max_bytes=max_bytes,
+            expected_format=expected_format,
+        )
+
+    @classmethod
+    def parse(
+        cls,
+        payload: Mapping[str, object],
+        *,
+        max_rows: int,
+        max_bytes: int,
+        expected_format: str = "CSV",
+    ) -> Manifest:
+        """Validate format, completeness, schema, ranges and aggregate counts."""
+        if _count(max_rows) == 0 or _count(max_bytes) == 0:
+            raise ManifestError("Result limits must be positive.")
+        if expected_format not in ("CSV", "ARROW_STREAM"):
+            raise ManifestError("Unsupported result format.")
+        if payload.get("format") != expected_format:
+            raise ManifestError("Result format does not match the request.")
+        if payload.get("truncated") is not False:
+            raise ManifestError("Result is truncated or completeness is unknown.")
+        rows = _count(payload.get("total_row_count"))
+        size = _count(payload.get("total_byte_count"))
+        count = _count(payload.get("total_chunk_count"))
+        if rows > max_rows or size > max_bytes:
+            raise ManifestError("Result exceeds configured limits.")
+        schema = _object(payload.get("schema"))
+        columns: list[ManifestColumn] = []
+        for position, value in enumerate(_array(schema.get("columns"))):
+            column = _object(value)
+            if _count(column.get("position")) != position:
+                raise ManifestError("Invalid column sequence.")
+            columns.append(
+                ManifestColumn(
+                    position, _text(column.get("name")), _text(column.get("type_text"))
+                )
+            )
+        if len(columns) != _count(schema.get("column_count")):
+            raise ManifestError("Column count mismatch.")
+        chunks = tuple(
+            Chunk.from_payload(item) for item in _array(payload.get("chunks"))
+        )
+        if len(chunks) != count:
+            raise ManifestError("Chunk count mismatch.")
+        offset = 0
+        byte_total = 0
+        for index, chunk in enumerate(chunks):
+            if chunk.chunk_index != index or chunk.row_offset != offset:
+                raise ManifestError("Invalid chunk sequence or row offset.")
+            offset += chunk.row_count
+            byte_total += chunk.byte_count
+        if offset != rows or byte_total != size:
+            raise ManifestError("Manifest totals mismatch.")
+        return cls(tuple(columns), chunks, rows, size)
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\response_parser.py
+================================================================================
+
+"""Parse the statement response envelope without exposing sensitive values."""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import cast
+
+from centra.infrastructure.databricks.statement_state import StatementState
+
+
+class StatementResponseError(ValueError):
+    """Indicate an invalid statement response or identifier."""
+
+
+def validate_statement_id(value: object) -> str:
+    """Validate a statement identifier before using it as a path segment."""
+    if not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9_-]+", value) is None:
+        raise StatementResponseError("Invalid statement identifier.")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class StatementResponse:
+    """Carry execution state and opaque result metadata for later recovery."""
+
+    statement_id: str
+    state: StatementState
+    manifest: Mapping[str, object] | None = field(default=None, repr=False)
+    result: Mapping[str, object] | None = field(default=None, repr=False)
+    error_code: str | None = field(default=None, repr=False)
+
+
+class ResponseParser:
+    """Validate the statement envelope and retain only needed metadata."""
+
+    @staticmethod
+    def _object(value: object) -> dict[str, object]:
+        if not isinstance(value, dict):
+            raise StatementResponseError("Expected a JSON object.")
+        if any(not isinstance(key, str) for key in value):
+            raise StatementResponseError("Invalid JSON object key.")
+        return cast("dict[str, object]", value)
+
+    def _optional_object(self, value: object) -> dict[str, object] | None:
+        if value is None:
+            return None
+        return self._object(value)
+
+    def parse(self, payload: object) -> StatementResponse:
+        """Parse a decoded JSON envelope without logging its contents."""
+        envelope = self._object(payload)
+        statement_id = validate_statement_id(envelope.get("statement_id"))
+        status = self._object(envelope.get("status"))
+        raw_state = status.get("state")
+        if not isinstance(raw_state, str):
+            raise StatementResponseError("Missing or invalid statement state.")
+        try:
+            state = StatementState(raw_state)
+        except ValueError:
+            raise StatementResponseError("Unknown statement state.") from None
+        error = self._optional_object(status.get("error"))
+        error_code = None if error is None else error.get("error_code")
+        if error_code is not None and not isinstance(error_code, str):
+            raise StatementResponseError("Invalid statement error code.")
+        return StatementResponse(
+            statement_id=statement_id,
+            state=state,
+            manifest=self._optional_object(envelope.get("manifest")),
+            result=self._optional_object(envelope.get("result")),
+            error_code=error_code,
+        )
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\result_decoder.py
+================================================================================
+
+"""Validate external CSV records and optional Arrow IPC streams progressively."""
+
+from __future__ import annotations
+
+import codecs
+import csv
+from importlib import import_module
+from io import StringIO
+from typing import TYPE_CHECKING, Protocol, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterator, Sequence
+
+    from centra.infrastructure.databricks.manifest import Chunk
+
+
+class CsvDecodeError(ValueError):
+    """Indicate invalid or incomplete CSV without retaining data values."""
+
+
+def _lines(blocks: Iterator[bytes]) -> Iterator[str]:
+    """Decode UTF-8 across block boundaries and split only on LF."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    fragments: list[str] = []
+    for block in blocks:
+        parts = decoder.decode(block).split("\n")
+        for part in parts[:-1]:
+            fragments.append(part)
+            yield "".join(fragments) + "\n"
+            fragments.clear()
+        fragments.append(parts[-1])
+    fragments.append(decoder.decode(b"", final=True))
+    pending = "".join(fragments)
+    if pending:
+        yield pending
+
+
+class ResultDecoder:
+    """Validate actual row counts and deliver UTF-8 CSV records in order."""
+
+    def iter_csv(
+        self,
+        chunk: Chunk,
+        columns: tuple[str, ...],
+        blocks: Iterator[bytes],
+    ) -> Generator[bytes, None, None]:
+        """Yield normalized CSV; header belongs exclusively to chunk zero."""
+        count = 0
+        output = StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\r\n")
+        try:
+            records = csv.reader(_lines(blocks), strict=True)
+            if chunk.chunk_index == 0:
+                header = next(records, None)
+                if header != list(columns):
+                    raise CsvDecodeError("CSV header does not match the schema.")
+                writer.writerow(columns)
+                yield output.getvalue().encode("utf-8")
+                output.seek(0)
+                output.truncate(0)
+            for row in records:
+                if len(row) != len(columns):
+                    raise CsvDecodeError("CSV record width does not match schema.")
+                count += 1
+                if count > chunk.row_count:
+                    raise CsvDecodeError("CSV contains more rows than declared.")
+                writer.writerow(row)
+                yield output.getvalue().encode("utf-8")
+                output.seek(0)
+                output.truncate(0)
+            if count != chunk.row_count:
+                raise CsvDecodeError("CSV row count does not match manifest.")
+        except (UnicodeError, csv.Error):
+            raise CsvDecodeError("Invalid UTF-8 or CSV syntax.") from None
+
+
+class ArrowDecodeError(ValueError):
+    """Indicate invalid Arrow IPC data or an unavailable Arrow backend."""
+
+
+class _ArrowSchema(Protocol):
+    @property
+    def names(self) -> Sequence[str]: ...
+
+    def equals(self, other: _ArrowSchema, *, check_metadata: bool) -> bool: ...
+
+
+class _ArrowBatch(Protocol):
+    @property
+    def num_rows(self) -> int: ...
+
+    def validate(self, *, full: bool) -> None: ...
+
+
+class _ArrowReader(Protocol):
+    @property
+    def schema(self) -> _ArrowSchema: ...
+
+    def __iter__(self) -> Iterator[_ArrowBatch]: ...
+
+    def close(self) -> None: ...
+
+
+class _ArrowIPC(Protocol):
+    def open_stream(self, source: _ArrowInput) -> _ArrowReader: ...
+
+
+class _ArrowInput:
+    """Expose bounded reads and keep only bytes consumed since the last batch."""
+
+    def __init__(self, blocks: Iterator[bytes], limit: int) -> None:
+        self._blocks = blocks
+        self._remaining = limit
+        self._limit = limit
+        self._pending = b""
+        self._captured: list[bytes] = []
+        self.closed = False
+        self.mode = "rb"
+
+    def tell(self) -> int:
+        return self._limit - self._remaining
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def read(self, size: int = -1) -> bytes:
+        """Reject unbounded reads; capture exactly the bytes returned."""
+        if self.closed or size < 0:
+            raise ArrowDecodeError("Invalid Arrow stream read.")
+        # Do not allocate according to untrusted IPC length fields.
+        wanted = min(size, self._remaining)
+        pieces: list[bytes] = []
+        while wanted:
+            if not self._pending:
+                self._pending = next(self._blocks, b"")
+                if not self._pending:
+                    break
+            piece = self._pending[:wanted]
+            self._pending = self._pending[len(piece) :]
+            wanted -= len(piece)
+            self._remaining -= len(piece)
+            pieces.append(piece)
+        data = b"".join(pieces)
+        if data:
+            self._captured.append(data)
+        return data
+
+    def drain_capture(self) -> Iterator[bytes]:
+        """Transfer the bytes consumed by the IPC parser since last validation."""
+        pieces, self._captured = self._captured, []
+        yield from pieces
+
+    def verify_end(self) -> None:
+        """Require the actual HTTP iterator to reach verified exhaustion."""
+        if self._remaining or self._pending or next(self._blocks, None) is not None:
+            raise ArrowDecodeError("Arrow stream has missing or trailing bytes.")
+
+
+class ArrowDecoder:
+    """Validate original Arrow IPC bytes by batch; never materialize a table.
+
+    Construct one instance per statement to compare schemas across chunks.
+    PyArrow is loaded only when this format is explicitly requested.
+    """
+
+    def __init__(self) -> None:
+        try:
+            self._ipc = cast(_ArrowIPC, import_module("pyarrow.ipc"))
+        except ImportError:
+            raise ArrowDecodeError(
+                "Authorized PyArrow installation is required."
+            ) from None
+        self._schema: _ArrowSchema | None = None
+
+    def iter_arrow(
+        self,
+        chunk: Chunk,
+        columns: tuple[str, ...],
+        blocks: Iterator[bytes],
+    ) -> Generator[bytes, None, None]:
+        """Yield original independently decodable IPC stream bytes provisionally."""
+        source = _ArrowInput(blocks, chunk.byte_count)
+        try:
+            reader = self._ipc.open_stream(source)
+            try:
+                schema = reader.schema
+                if tuple(schema.names) != columns:
+                    raise ArrowDecodeError("Arrow column names do not match manifest.")
+                if self._schema is not None and not self._schema.equals(
+                    schema, check_metadata=True
+                ):
+                    raise ArrowDecodeError("Arrow schema changed between chunks.")
+                self._schema = schema
+                yield from source.drain_capture()
+                count = 0
+                for batch in reader:
+                    batch.validate(full=True)
+                    count += batch.num_rows
+                    if count > chunk.row_count:
+                        raise ArrowDecodeError("Arrow row count exceeds manifest.")
+                    yield from source.drain_capture()
+                if count != chunk.row_count:
+                    raise ArrowDecodeError("Arrow row count does not match manifest.")
+                source.verify_end()
+                yield from source.drain_capture()
+            finally:
+                reader.close()
+        except ArrowDecodeError:
+            raise
+        except Exception:
+            raise ArrowDecodeError("Invalid or incomplete Arrow IPC stream.") from None
+        finally:
+            source.close()
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\retry_policy.py
+================================================================================
+
+"""Decide whether a failed Databricks request can be retried safely."""
+
+from dataclasses import dataclass
+from math import inf
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+@dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    """Calculate bounded backoff without performing I/O or sleeping."""
+
+    max_attempts: int = 3
+
+    def __post_init__(self) -> None:
+        """Enforce the same attempt bounds as DatabricksSettings."""
+        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 10:
+            raise ValueError("Maximum attempts must be an integer from 1 to 10.")
+
+    def next_delay(
+        self,
+        *,
+        method: str,
+        attempt: int,
+        remaining_seconds: float,
+        replay_safe: bool,
+        transient_failure: bool,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> float | None:
+        """Return a delay in seconds, or None when retry is not allowed.
+
+        Attempt is the number of the failed request, starting at one.
+        The caller must classify the failure and guarantee replay safety.
+        A missing status denotes a classified transient transport failure.
+        Retry-After must already be normalized to a nonnegative delay.
+        The caller owns the clock, waiting, deadline and resource cleanup.
+        """
+        if type(attempt) is not int or attempt < 1:
+            raise ValueError("Attempt must be a positive integer.")
+        if not -inf < remaining_seconds < inf:
+            raise ValueError("Remaining time must be finite.")
+        if retry_after_seconds is not None and not 0 <= retry_after_seconds < inf:
+            raise ValueError("Retry-After delay must be finite and non-negative.")
+
+        if method != "GET" or replay_safe is not True or transient_failure is not True:
+            return None
+        if attempt >= self.max_attempts:
+            return None
+        if status_code is not None and (
+            type(status_code) is not int or status_code not in _RETRYABLE_STATUS_CODES
+        ):
+            return None
+
+        delay = min(2.0 ** (attempt - 1), 8.0)
+        if retry_after_seconds is not None:
+            delay = max(delay, retry_after_seconds)
+        if delay >= remaining_seconds:
+            return None
+        return delay
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\settings.py
+================================================================================
+
+"""Define validated settings for Databricks SQL extraction."""
+
+import re
+from dataclasses import dataclass, field
+
+from centra.application.ports.query_executor import ResultFormat
+from centra.infrastructure.configuration.errors import ConfigurationError
+
+_DNS_NAME = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
+)
+_MAX_INT64 = 2**63 - 1
+
+
+def _is_dns_name(value: str) -> bool:
+    """Accept canonical ASCII DNS names, not URLs, IPs or wildcards."""
+    return len(value) <= 253 and _DNS_NAME.fullmatch(value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class DatabricksSettings:
+    """Hold explicit per-statement limits and approved destination names.
+
+    Only EXTERNAL_LINKS with CONTINUE is planned for the initial adapter.
+    Settings validation does not authorize or establish network connections.
+    """
+
+    host: str = field(repr=False)
+    warehouse_id: str = field(repr=False)
+    external_download_hosts: tuple[str, ...] = field(repr=False)
+    max_result_rows: int
+    max_result_bytes: int
+    result_format: ResultFormat = ResultFormat.CSV
+    wait_timeout_seconds: int = 10
+    poll_interval_seconds: int = 3
+    connect_timeout_seconds: int = 10
+    api_read_timeout_seconds: int = 30
+    external_read_timeout_seconds: int = 120
+    execution_deadline_seconds: int = 900
+    recovery_deadline_seconds: int = 900
+    read_block_bytes: int = 65_536
+    max_attempts: int = 3
+    automatic_external_links: bool = False
+    token: str | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Validate settings without exposing destination values in errors."""
+        if (
+            not isinstance(self.host, str)
+            or not self.host.startswith("https://")
+            or not _is_dns_name(self.host.removeprefix("https://"))
+        ):
+            raise ConfigurationError("Host must be a canonical HTTPS origin.")
+
+        if (
+            not isinstance(self.warehouse_id, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]+", self.warehouse_id) is None
+        ):
+            raise ConfigurationError("Warehouse identifier is invalid.")
+
+        if self.token is not None and (
+            not isinstance(self.token, str)
+            or not self.token
+            or any(not 33 <= ord(char) <= 126 for char in self.token)
+        ):
+            raise ConfigurationError("Databricks token must be nonblank ASCII text.")
+        if type(self.automatic_external_links) is not bool:
+            raise ConfigurationError("Automatic external links flag must be boolean.")
+        if not isinstance(self.external_download_hosts, tuple) or (
+            not self.external_download_hosts and not self.automatic_external_links
+        ):
+            raise ConfigurationError(
+                "External download hosts require a nonempty tuple."
+            )
+
+        if self.automatic_external_links and self.external_download_hosts:
+            raise ConfigurationError(
+                "Automatic links cannot use an explicit host list."
+            )
+
+        hosts: set[str] = set()
+        workspace_host = self.host.removeprefix("https://")
+        for host in self.external_download_hosts:
+            if not isinstance(host, str) or not _is_dns_name(host):
+                raise ConfigurationError("External download hostname is invalid.")
+            if host == workspace_host or host in hosts:
+                raise ConfigurationError("External download hosts must be distinct.")
+            hosts.add(host)
+
+        positive_integers = (
+            self.max_result_rows,
+            self.max_result_bytes,
+            self.poll_interval_seconds,
+            self.connect_timeout_seconds,
+            self.api_read_timeout_seconds,
+            self.external_read_timeout_seconds,
+            self.execution_deadline_seconds,
+            self.recovery_deadline_seconds,
+            self.read_block_bytes,
+            self.max_attempts,
+        )
+        for value in positive_integers:
+            if type(value) is not int or not 1 <= value <= _MAX_INT64:
+                raise ConfigurationError(
+                    "Numeric settings require positive int64 values."
+                )
+
+        timeouts = (
+            self.poll_interval_seconds,
+            self.connect_timeout_seconds,
+            self.api_read_timeout_seconds,
+            self.external_read_timeout_seconds,
+            self.execution_deadline_seconds,
+            self.recovery_deadline_seconds,
+        )
+        for timeout in timeouts:
+            if timeout > 86_400:
+                raise ConfigurationError("Timeouts must not exceed 86400 seconds.")
+
+        if self.max_attempts > 10:
+            raise ConfigurationError("Maximum attempts must not exceed 10.")
+
+        if self.read_block_bytes > 1_048_576:
+            raise ConfigurationError("Read block must not exceed 1 MiB.")
+
+        wait = self.wait_timeout_seconds
+        if type(wait) is not int or not (wait == 0 or 5 <= wait <= 50):
+            raise ConfigurationError(
+                "Wait timeout must be 0 or between 5 and 50 seconds."
+            )
+
+        if self.api_read_timeout_seconds <= wait:
+            raise ConfigurationError("API read timeout must exceed the wait timeout.")
+
+        if self.execution_deadline_seconds <= wait:
+            raise ConfigurationError("Execution deadline must exceed the wait timeout.")
+
+        if not isinstance(self.result_format, ResultFormat):
+            raise ConfigurationError("Result format is invalid.")
+
+    def allows_external_host(self, hostname: str) -> bool:
+        """Trust returned HTTPS DNS destinations in automatic mode, or an allowlist."""
+        if self.automatic_external_links:
+            return _is_dns_name(hostname)
+        return hostname in self.external_download_hosts
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\statement_poller.py
+================================================================================
+
+"""Deadline-bound polling and explicit cancellation confirmation."""
+
+from __future__ import annotations
+
+import math
+from time import monotonic, sleep
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from centra.infrastructure.databricks.databricks_client import DatabricksClient
+    from centra.infrastructure.databricks.response_parser import StatementResponse
+
+
+class StatementDeadlineError(TimeoutError):
+    """Indicate that the polling budget expired, not that SQL was canceled."""
+
+    def __init__(self, statement_id: str) -> None:
+        super().__init__("Statement polling deadline expired.")
+        self.statement_id = statement_id
+
+
+class StatementPoller:
+    """Wait for a terminal remote state without resubmitting SQL."""
+
+    def __init__(
+        self,
+        client: DatabricksClient,
+        *,
+        poll_interval_seconds: float,
+        clock: Callable[[], float] = monotonic,
+        sleeper: Callable[[float], None] = sleep,
+    ) -> None:
+        if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
+            raise ValueError("Polling interval must be finite and positive.")
+        self._client = client
+        self._interval = poll_interval_seconds
+        self._clock = clock
+        self._sleep = sleeper
+
+    def _remaining(self, statement_id: str, deadline: float) -> float:
+        if not math.isfinite(deadline):
+            raise ValueError("Polling deadline must be finite.")
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise StatementDeadlineError(statement_id)
+        return remaining
+
+    def wait(self, initial: StatementResponse, *, deadline: float) -> StatementResponse:
+        """Return the observed terminal state or raise on budget expiration."""
+        current = initial
+        while not current.state.is_terminal:
+            remaining = self._remaining(current.statement_id, deadline)
+            self._sleep(min(self._interval, remaining))
+            self._remaining(current.statement_id, deadline)
+            current = self._client.get(current.statement_id, deadline=deadline)
+            self._remaining(current.statement_id, deadline)
+        return current
+
+    def cancel_and_wait(
+        self, initial: StatementResponse, *, deadline: float
+    ) -> StatementResponse:
+        """Request cancellation and observe the actual resulting terminal state."""
+        if initial.state.is_terminal:
+            return initial
+        self._remaining(initial.statement_id, deadline)
+        self._client.cancel(initial.statement_id, deadline=deadline)
+        self._remaining(initial.statement_id, deadline)
+        current = self._client.get(initial.statement_id, deadline=deadline)
+        self._remaining(initial.statement_id, deadline)
+        return self.wait(current, deadline=deadline)
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\statement_state.py
+================================================================================
+
+"""Remote states of the Databricks Statement Execution API."""
+
+from enum import StrEnum
+
+
+class StatementState(StrEnum):
+    """Represent remote execution independently of CENTRA run status."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELED = "CANCELED"
+    CLOSED = "CLOSED"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Return whether execution polling can stop."""
+        return self not in (StatementState.PENDING, StatementState.RUNNING)
+
+    @property
+    def has_available_result(self) -> bool:
+        """Return whether the remote state indicates results can be fetched."""
+        return self is StatementState.SUCCEEDED
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\databricks\__init__.py
+================================================================================
+
+"""Databricks infrastructure integration."""
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\observability\logging_config.py
+================================================================================
+
+"""Centralized logging configuration for CENTRA."""
+
+import json
+import logging
+import re
+from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from centra.infrastructure.configuration.errors import ConfigurationError
+from centra.infrastructure.configuration.settings import LoggingSettings
+
+_LOGGER_NAME = "centra"
+_LOG_FILE_NAME = "centra.log"
+_REDACTED = "[REDACTED]"
+
+_SENSITIVE_PATTERN = re.compile(
+    r"\b(?:"
+    r"password|passwd|pwd|secret|credentials?|"
+    r"client[_ -]?secret|"
+    r"(?:access|refresh|auth|api)[_ -]?token|token|"
+    r"api[_ -]?key|authorization"
+    r")\b[\"']?\s*[:=]"
+    r"|\bBearer\s+\S",
+    re.IGNORECASE,
+)
+
+
+def _redact_sensitive_value(value: object) -> object:
+    """Suppress fields containing recognized credential patterns."""
+    if _SENSITIVE_PATTERN.search(str(value)):
+        return _REDACTED
+
+    return value
+
+
+class _JsonFormatter(logging.Formatter):
+    """Format log records as structured JSON."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Convert a log record into a single JSON line."""
+        timestamp = datetime.fromtimestamp(
+            record.created,
+            tz=UTC,
+        ).isoformat(timespec="milliseconds")
+
+        payload = {
+            "timestamp": timestamp.replace("+00:00", "Z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "event": getattr(record, "event", None),
+            "run_id": getattr(record, "run_id", None),
+            "initiative": getattr(record, "initiative", None),
+        }
+
+        if record.exc_info is not None:
+            exception_type = record.exc_info[0]
+
+            if exception_type is not None:
+                payload["exception_type"] = exception_type.__name__
+
+        sanitized_payload = {
+            key: _redact_sensitive_value(value) for key, value in payload.items()
+        }
+
+        return json.dumps(
+            sanitized_payload,
+            ensure_ascii=False,
+            default=str,
+        )
+
+
+def configure_logging(
+    settings: LoggingSettings,
+    logs_directory: Path,
+) -> logging.Logger:
+    """Configure and return the CENTRA application logger."""
+    logger = logging.getLogger(_LOGGER_NAME)
+    formatter = _JsonFormatter()
+    handlers: list[logging.Handler] = []
+
+    try:
+        if settings.console_enabled:
+            handlers.append(logging.StreamHandler())
+
+        if settings.file_enabled:
+            logs_directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            handlers.append(
+                RotatingFileHandler(
+                    logs_directory / _LOG_FILE_NAME,
+                    mode="a",
+                    maxBytes=settings.max_bytes,
+                    backupCount=settings.backup_count,
+                    encoding="utf-8",
+                )
+            )
+
+        for handler in handlers:
+            handler.setLevel(settings.level)
+            handler.setFormatter(formatter)
+
+    except (OSError, ValueError) as error:
+        for handler in handlers:
+            handler.close()
+
+        raise ConfigurationError("Unable to configure CENTRA logging.") from error
+
+    for existing_handler in logger.handlers[:]:
+        logger.removeHandler(existing_handler)
+        existing_handler.close()
+
+    logger.setLevel(settings.level)
+    logger.propagate = False
+
+    for handler in handlers:
+        logger.addHandler(handler)
+
+    return logger
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\observability\__init__.py
+================================================================================
+
+"""Observability infrastructure for CENTRA."""
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\csv_export.py
+================================================================================
+
+"""Stream verified Parquet projections."""
+
+from collections.abc import Iterator, Sequence
+from importlib import import_module
+from typing import Protocol, cast
+
+from centra.domain.dataset import DatasetSnapshot, PersistenceError
+from centra.infrastructure.persistence.dataset_repository import LocalDatasetRepository
+
+
+class RowBatch(Protocol):
+    def to_pylist(self) -> list[dict[str, object]]: ...
+
+
+class RowSchema(Protocol):
+    @property
+    def names(self) -> list[str]: ...
+
+
+class RowFile(Protocol):
+    @property
+    def schema_arrow(self) -> RowSchema: ...
+
+    def iter_batches(
+        self, *, batch_size: int, columns: list[str]
+    ) -> Iterator[RowBatch]: ...
+
+    def close(self) -> None: ...
+
+
+class RowParquet(Protocol):
+    def ParquetFile(self, source: str) -> RowFile: ...
+
+
+def read_rows(
+    repository: LocalDatasetRepository,
+    snapshot: DatasetSnapshot,
+    columns: Sequence[str],
+    *,
+    exact_schema: bool = False,
+) -> Iterator[dict[str, object]]:
+    paths = repository.parquet_paths(snapshot)
+    parquet = cast(RowParquet, import_module("pyarrow.parquet"))
+    count = 0
+    for path in paths:
+        reader = parquet.ParquetFile(str(path))
+        try:
+            names = reader.schema_arrow.names
+            if not set(columns).issubset(names) or (
+                exact_schema and list(columns) != names
+            ):
+                raise PersistenceError("Parquet export schema differs.")
+            for batch in reader.iter_batches(batch_size=4096, columns=list(columns)):
+                for row in batch.to_pylist():
+                    count += 1
+                    yield row
+        finally:
+            reader.close()
+    if count != snapshot.rows or repository.parquet_paths(snapshot) != paths:
+        raise PersistenceError("Parquet export inventory differs.")
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\dataset_repository.py
+================================================================================
+
+"""Publish immutable generations and recover whole-request checkpoints."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from shutil import rmtree
+from time import sleep, time
+from traceback import extract_tb
+from typing import Protocol
+
+from centra.application.ports.dataset_repository import DatasetSession
+from centra.application.ports.query_executor import ResultConsumer
+from centra.domain.dataset import (
+    Checkpoint,
+    DatasetKey,
+    DatasetSnapshot,
+    PersistenceError,
+    check_digest,
+)
+from centra.infrastructure.persistence.files import (
+    file_digest,
+    integer,
+    read_json,
+    safe_path,
+    storage_root,
+    sync_file,
+    text,
+    write_json,
+)
+
+
+class ProvisionalConsumer(ResultConsumer, Protocol):
+    @property
+    def finished(self) -> bool: ...
+
+    def close(self) -> None: ...
+
+
+class FileCodec(Protocol):
+    @property
+    def policy(self) -> str: ...
+
+    def consumer(self, path: Path) -> ProvisionalConsumer: ...
+
+    def inspect(self, path: Path) -> tuple[int, str]: ...
+
+
+def _checkpoint(raw: object) -> Checkpoint:
+    if not isinstance(raw, dict):
+        raise PersistenceError("Invalid checkpoint metadata.")
+    return Checkpoint(
+        integer(raw.get("index")),
+        text(raw.get("request_digest")),
+        integer(raw.get("rows")),
+        text(raw.get("schema_digest")),
+        text(raw.get("file_digest")),
+    )
+
+
+def _job(key: DatasetKey, policy: str, plan: str) -> dict[str, object]:
+    check_digest(plan)
+    return {"version": 1, "key": asdict(key), "policy": policy, "plan": plan}
+
+
+def _verify(path: Path, checkpoint: Checkpoint, codec: FileCodec) -> None:
+    if file_digest(path) != checkpoint.file_digest:
+        raise PersistenceError("Checkpoint file integrity failure.")
+    if codec.inspect(path) != (checkpoint.rows, checkpoint.schema_digest):
+        raise PersistenceError("Checkpoint content mismatch.")
+
+
+def _rename_directory(source: Path, destination: Path, operation: str) -> None:
+    """Retry only transient Windows rename errors under the existing writer lock."""
+    delays = (0.05, 0.1, 0.2, 0.4)
+    attempt = 0
+    while True:
+        safe_path(source)
+        safe_path(destination)
+        if destination.exists():
+            raise PersistenceError("Rename destination already exists.")
+        try:
+            source.rename(destination)
+            return
+        except OSError as error:
+            winerror = getattr(error, "winerror", None)
+            if winerror not in (5, 32, 33) or attempt == len(delays):
+                raise PersistenceError(
+                    f"Dataset {operation} rename failed: "
+                    f"errno={error.errno}, winerror={winerror}, "
+                    f"attempts={attempt + 1}."
+                ) from None
+            sleep(delays[attempt])
+            attempt += 1
+
+
+class LocalDatasetRepository:
+    """Store snapshots under cache, with same-volume staging and one writer."""
+
+    def __init__(self, workspace: Path, codec: FileCodec) -> None:
+        self._root = safe_path(storage_root(workspace) / "cache" / "centra_persistence")
+        self._codec = codec
+
+    def _base(self, key: DatasetKey) -> Path:
+        return safe_path(self._root / key.name)
+
+    def _published(self, key: DatasetKey) -> Path:
+        return safe_path(self._base(key) / key.generation)
+
+    @contextmanager
+    def session(
+        self, key: DatasetKey, *, plan_digest: str, resume: bool
+    ) -> Iterator[DatasetSession]:
+        job = _job(key, self._codec.policy, plan_digest)
+        base = self._base(key)
+        final = self._published(key)
+        stage = safe_path(base / f".{key.generation}.pending")
+        lock = safe_path(base / f".{key.generation}.lock")
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            lock.mkdir()
+        except OSError:
+            raise PersistenceError(
+                "Could not acquire exclusive dataset writer."
+            ) from None
+        try:
+            if final.exists():
+                raise PersistenceError("Published generation is immutable; use lookup.")
+            if stage.exists():
+                if not resume or read_json(stage / "job.json") != job:
+                    raise PersistenceError(
+                        "Resume requires the original source, plan and policy."
+                    )
+            else:
+                stage.mkdir()
+                write_json(stage / "job.json", job)
+            current = _LocalSession(key, stage, final, self._codec, plan_digest)
+            try:
+                yield current
+            finally:
+                current.close()
+        except OSError as error:
+            operation = extract_tb(error.__traceback__)[-1].name
+            raise PersistenceError(
+                "Dataset filesystem operation failed: "
+                f"operation={operation}, errno={error.errno}, "
+                f"winerror={getattr(error, 'winerror', None)}."
+            ) from None
+        finally:
+            lock.rmdir()
+
+    def _load(self, key: DatasetKey) -> DatasetSnapshot | None:
+        final = self._published(key)
+        if not final.exists():
+            return None
+        job = read_json(final / "job.json")
+        raw = read_json(final / "manifest.json")
+        items = raw.get("checkpoints")
+        if not isinstance(items, list):
+            raise PersistenceError("Invalid manifest inventory.")
+        snapshot = DatasetSnapshot(
+            key,
+            integer(raw.get("committed_at")),
+            tuple(_checkpoint(item) for item in items),
+        )
+        if job != _job(key, self._codec.policy, snapshot.plan_digest):
+            raise PersistenceError("Published dataset identity or policy mismatch.")
+        if raw.get("key") != asdict(key):
+            raise PersistenceError("Published manifest identity mismatch.")
+        actual = {item.name for item in final.iterdir()} - {"job.json", "manifest.json"}
+        if actual != {str(item.index) for item in snapshot.checkpoints}:
+            raise PersistenceError("Unexpected published inventory.")
+        for checkpoint in snapshot.checkpoints:
+            directory = safe_path(final / str(checkpoint.index))
+            if _checkpoint(read_json(directory / "checkpoint.json")) != checkpoint:
+                raise PersistenceError("Published checkpoint metadata mismatch.")
+            _verify(directory / "data.parquet", checkpoint, self._codec)
+        return snapshot
+
+    def lookup(self, key: DatasetKey, max_age_seconds: int) -> DatasetSnapshot | None:
+        if type(max_age_seconds) is not int or max_age_seconds < 0:
+            raise PersistenceError("Invalid cache lifetime.")
+        try:
+            snapshot = self._load(key)
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, PersistenceError):
+                raise
+            raise PersistenceError("Published dataset verification failed.") from None
+        if snapshot is None:
+            return None
+        age = int(time()) - snapshot.committed_at
+        return snapshot if 0 <= age <= max_age_seconds else None
+
+    def open_generation(self, name: str, generation: str) -> DatasetSnapshot:
+        """Open an explicitly named published historical generation, no TTL."""
+        probe = DatasetKey(name, generation, "0" * 64)
+        raw = read_json(self._published(probe) / "manifest.json")
+        identity = raw.get("key")
+        if not isinstance(identity, dict):
+            raise PersistenceError("Invalid published dataset identity.")
+        key = DatasetKey(name, generation, text(identity.get("revision")))
+        snapshot = self._load(key)
+        if snapshot is None:
+            raise PersistenceError("Published generation is missing.")
+        return snapshot
+
+    def parquet_paths(self, snapshot: DatasetSnapshot) -> tuple[Path, ...]:
+        """Return exact verified files, never directory globs or arbitrary input."""
+        if self._load(snapshot.key) != snapshot:
+            raise PersistenceError("Snapshot no longer matches published metadata.")
+        return tuple(
+            safe_path(self._published(snapshot.key) / str(item.index) / "data.parquet")
+            for item in snapshot.checkpoints
+        )
+
+
+class _LocalSession:
+    def __init__(
+        self, key: DatasetKey, stage: Path, final: Path, codec: FileCodec, plan: str
+    ) -> None:
+        self._key, self._stage, self._final, self._codec = key, stage, final, codec
+        self._plan = plan
+        self._active: tuple[int, Path, ProvisionalConsumer] | None = None
+
+    def checkpoint(self, index: int, request_digest: str) -> Checkpoint | None:
+        directory = safe_path(self._stage / str(index))
+        if not directory.exists():
+            return None
+        item = _checkpoint(read_json(directory / "checkpoint.json"))
+        if item.index != index or item.request_digest != request_digest:
+            raise PersistenceError("Extraction plan differs from checkpoint.")
+        _verify(directory / "data.parquet", item, self._codec)
+        return item
+
+    def consumer(self, index: int) -> ResultConsumer:
+        if self._active is not None:
+            raise PersistenceError("Another provisional writer is active.")
+        directory = safe_path(self._stage / f".{index}.partial")
+        if directory.exists():
+            rmtree(directory)
+        directory.mkdir()
+        consumer = self._codec.consumer(directory / "data.parquet")
+        self._active = (index, directory, consumer)
+        return consumer
+
+    def seal(self, index: int, request_digest: str, rows: int) -> Checkpoint:
+        if self._active is None:
+            raise PersistenceError("No active provisional writer.")
+        active_index, directory, consumer = self._active
+        if active_index != index or not consumer.finished:
+            raise PersistenceError("Cannot seal an unfinished request.")
+        path = directory / "data.parquet"
+        actual_rows, schema = self._codec.inspect(path)
+        if actual_rows != rows:
+            raise PersistenceError("Persisted row count differs from extraction.")
+        sync_file(path)
+        checkpoint = Checkpoint(index, request_digest, rows, schema, file_digest(path))
+        write_json(directory / "checkpoint.json", asdict(checkpoint))
+        destination = safe_path(self._stage / str(index))
+        if destination.exists():
+            raise PersistenceError("Checkpoint already exists.")
+        _rename_directory(directory, destination, "checkpoint")
+        self._active = None
+        return checkpoint
+
+    def publish(self, checkpoints: tuple[Checkpoint, ...]) -> DatasetSnapshot:
+        if self._active is not None:
+            raise PersistenceError("Provisional writer is still active.")
+        snapshot = DatasetSnapshot(self._key, int(time()), checkpoints)
+        if snapshot.plan_digest != self._plan:
+            raise PersistenceError("Checkpoint plan digest mismatch.")
+        expected = {str(item.index) for item in checkpoints}
+        # Remove only known abandoned partial directories, never sealed checkpoints.
+        for directory in self._stage.iterdir():
+            if directory.name.startswith(".") and directory.name.endswith(".partial"):
+                rmtree(safe_path(directory))
+        actual = {item.name for item in self._stage.iterdir()} - {
+            "job.json",
+            "manifest.json",
+        }
+        if actual != expected:
+            raise PersistenceError(
+                "Checkpoint inventory differs from the complete plan."
+            )
+        for item in checkpoints:
+            if self.checkpoint(item.index, item.request_digest) != item:
+                raise PersistenceError("Checkpoint changed before publication.")
+        manifest = safe_path(self._stage / "manifest.json")
+        manifest.unlink(missing_ok=True)
+        write_json(manifest, asdict(snapshot))
+        if self._final.exists():
+            raise PersistenceError("Published generation already exists.")
+        _rename_directory(self._stage, self._final, "publication")
+        return snapshot
+
+    def close(self) -> None:
+        if self._active is not None:
+            _, directory, consumer = self._active
+            self._active = None
+            try:
+                consumer.close()
+            finally:
+                rmtree(safe_path(directory))
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\duckdb_engine.py
+================================================================================
+
+"""Read verified Parquet snapshots and optionally materialize a local database."""
+
+from __future__ import annotations
+
+from importlib import import_module
+from pathlib import Path
+from typing import Protocol, cast
+
+from centra.domain.dataset import DatasetSnapshot, PersistenceError
+from centra.infrastructure.persistence.dataset_repository import LocalDatasetRepository
+from centra.infrastructure.persistence.files import safe_path, storage_root
+
+
+class Connection(Protocol):
+    def execute(
+        self, query: str, parameters: list[object] | None = None
+    ) -> Connection: ...
+
+    def fetchone(self) -> tuple[object, ...] | None: ...
+
+    def close(self) -> None: ...
+
+
+class DuckDB(Protocol):
+    def connect(self, database: str, *, config: dict[str, object]) -> Connection: ...
+
+
+class DuckDBEngine:
+    """Expose fixed statements only; arbitrary transformation SQL is Phase 04."""
+
+    def __init__(self, workspace: Path, repository: LocalDatasetRepository) -> None:
+        self._database = safe_path(storage_root(workspace) / "database")
+        self._repository = repository
+        try:
+            self._duckdb = cast(DuckDB, import_module("duckdb"))
+        except ImportError:
+            raise PersistenceError(
+                "Authorized DuckDB installation is required."
+            ) from None
+
+    def count(self, snapshot: DatasetSnapshot) -> int:
+        """Count rows from the exact verified files using a bounded SQL engine."""
+        return self._run(snapshot, persist=False)
+
+    def materialize(self, snapshot: DatasetSnapshot) -> int:
+        """Atomically replace a derived table inside a generation-specific DB."""
+        return self._run(snapshot, persist=True)
+
+    def _run(self, snapshot: DatasetSnapshot, *, persist: bool) -> int:
+        paths = [str(path) for path in self._repository.parquet_paths(snapshot)]
+        database = ":memory:"
+        if persist:
+            directory = safe_path(self._database / snapshot.key.name)
+            directory.mkdir(parents=True, exist_ok=True)
+            db = safe_path(directory / f"{snapshot.key.generation}.duckdb")
+            database = str(db)
+        try:
+            connection = self._duckdb.connect(
+                database,
+                config={
+                    "autoload_known_extensions": False,
+                    "autoinstall_known_extensions": False,
+                    "allow_unsigned_extensions": False,
+                    "allow_community_extensions": False,
+                    "allow_persistent_secrets": False,
+                    "memory_limit": "512MB",
+                    "threads": 2,
+                    "max_temp_directory_size": "0B",
+                },
+            )
+            try:
+                # SET accepts a list literal. Escape validated local paths as SQL
+                # string literals; business queries remain parameterized.
+                literals = ", ".join(
+                    "'" + path.replace("'", "''") + "'" for path in paths
+                )
+                connection.execute(f"SET allowed_paths = [{literals}]")
+                connection.execute("SET enable_external_access = false")
+                connection.execute("SET lock_configuration = true")
+                result = connection.execute(
+                    "SELECT count(*) FROM read_parquet(?)", [paths]
+                ).fetchone()
+                if result is None or result[0] != snapshot.rows:
+                    raise PersistenceError("DuckDB row count does not match snapshot.")
+                if persist:
+                    connection.execute(
+                        "CREATE OR REPLACE TABLE dataset AS "
+                        "SELECT * FROM read_parquet(?)",
+                        [paths],
+                    )
+                return snapshot.rows
+            finally:
+                connection.close()
+        except Exception:
+            raise PersistenceError("DuckDB snapshot operation failed.") from None
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\duckdb_sql_executor.py
+================================================================================
+
+"""Execute reviewed SELECTs in a restricted, bounded in-memory DuckDB session."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
+from functools import partial
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from typing import Protocol, cast
+
+from centra.application.ports.query_executor import (
+    ResultColumn,
+    ResultConsumer,
+    ResultFormat,
+)
+from centra.application.validation_engine import ValidationEngine
+from centra.domain.dataset import PersistenceError
+from centra.domain.transformation import TransformationError, TransformationPlan
+from centra.infrastructure.configuration.settings import DuckDBSettings
+from centra.infrastructure.persistence.dataset_repository import LocalDatasetRepository
+from centra.infrastructure.persistence.files import safe_path, storage_root
+from centra.infrastructure.persistence.local_sources import LocalSourceLoader
+from centra.infrastructure.persistence.parquet_repository import ParquetRepository
+
+_LOG = logging.getLogger("centra")
+_DEFAULT_SETTINGS = DuckDBSettings()
+
+
+class StatementType(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+class Statement(Protocol):
+    @property
+    def type(self) -> StatementType: ...
+
+
+class Connection(Protocol):
+    @property
+    def description(self) -> Sequence[Sequence[object]] | None: ...
+
+    def extract_statements(self, query: str) -> Sequence[Statement]: ...
+
+    def execute(
+        self, query: str, parameters: Sequence[object] | None = None
+    ) -> object: ...
+
+    def arrow(self, rows_per_batch: int) -> Reader: ...
+
+    def close(self) -> None: ...
+
+
+class DuckDB(Protocol):
+    def connect(self, database: str, *, config: dict[str, object]) -> Connection: ...
+
+
+class Buffer(Protocol):
+    def to_pybytes(self) -> bytes: ...
+
+
+class Sink(Protocol):
+    def getvalue(self) -> Buffer: ...
+
+
+class IPCWriter(Protocol):
+    def write_batch(self, batch: object) -> None: ...
+
+
+class Array(Protocol):
+    def to_pylist(self) -> list[object]: ...
+
+
+class Batch(Protocol):
+    @property
+    def num_rows(self) -> int: ...
+
+    def column(self, index: int) -> Array: ...
+
+    def cast(self, target_schema: object, *, safe: bool) -> Batch: ...
+
+
+class Reader(Protocol):
+    def __iter__(self) -> Iterator[Batch]: ...
+
+    def close(self) -> None: ...
+
+
+class Arrow(Protocol):
+    def schema(self, fields: Sequence[tuple[str, object]]) -> object: ...
+
+    def BufferOutputStream(self) -> Sink: ...
+
+
+class IPC(Protocol):
+    def new_stream(
+        self, sink: Sink, schema: object
+    ) -> AbstractContextManager[IPCWriter]: ...
+
+
+def _column_values(batch: Batch, index: int) -> list[object]:
+    return batch.column(index).to_pylist()
+
+
+class DuckDBSQLExecutor:
+    """Read approved sources only; do not publish or expose connection handles."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        repository: LocalDatasetRepository,
+        codec: ParquetRepository,
+        settings: DuckDBSettings = _DEFAULT_SETTINGS,
+    ) -> None:
+        self._loader = LocalSourceLoader(workspace, repository)
+        self._codec = codec
+        self._settings = settings
+        self._temp_root = safe_path(storage_root(workspace) / "cache" / "duckdb_temp")
+        try:
+            self._duckdb = cast(DuckDB, import_module("duckdb"))
+            self._arrow = cast(Arrow, import_module("pyarrow"))
+            self._ipc = cast(IPC, import_module("pyarrow.ipc"))
+        except ImportError:
+            raise TransformationError(
+                "Authorized analytical dependencies required."
+            ) from None
+
+    def execute(self, plan: TransformationPlan, consumer: ResultConsumer) -> int:
+        try:
+            prepared = self._loader.prepare(plan)
+            paths = self._loader.allowed_paths(plan, prepared)
+            self._temp_root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix="run-", dir=self._temp_root) as temporary:
+                connection = self._duckdb.connect(
+                    ":memory:",
+                    config={
+                        "autoload_known_extensions": False,
+                        "autoinstall_known_extensions": False,
+                        "allow_unsigned_extensions": False,
+                        "allow_community_extensions": False,
+                        "allow_persistent_secrets": False,
+                        "memory_limit": f"{self._settings.memory_mb}MB",
+                        "threads": self._settings.threads,
+                        "max_temp_directory_size": f"{self._settings.temp_gb}GB",
+                        "temp_directory": temporary,
+                        "preserve_insertion_order": False,
+                    },
+                )
+                try:
+                    literals = ", ".join(
+                        "'" + p.replace("'", "''") + "'" for p in paths
+                    )
+                    connection.execute(f"SET allowed_paths = [{literals}]")
+                    temp_literal = "'" + temporary.replace("'", "''") + "'"
+                    connection.execute(f"SET allowed_directories = [{temp_literal}]")
+                    connection.execute("SET enable_external_access = false")
+                    connection.execute("SET lock_configuration = true")
+                    statements = connection.extract_statements(plan.statement)
+                    if len(statements) != 1 or statements[0].type.name != "SELECT":
+                        raise TransformationError(
+                            "Only one reviewed SELECT is permitted."
+                        )
+                    _LOG.info(
+                        "LOCAL_LOAD_START", extra={"event": "transformation.load"}
+                    )
+                    self._loader.load(connection, plan, prepared)
+                    _LOG.info("LOCAL_SQL_START", extra={"event": "transformation.sql"})
+                    started = perf_counter()
+                    connection.execute(plan.statement, list(plan.parameters))
+                    _LOG.info(
+                        "LOCAL_SQL_EXECUTED; SECONDS=%.2f",
+                        perf_counter() - started,
+                        extra={"event": "transformation.sql_executed"},
+                    )
+                    started = perf_counter()
+                    rows = self._deliver(connection, plan, consumer)
+                    _LOG.info(
+                        "LOCAL_OUTPUT_VALIDATED; ROWS=%d; SECONDS=%.2f",
+                        rows,
+                        perf_counter() - started,
+                        extra={"event": "transformation.output_validated"},
+                    )
+                    # Revalidate source contents before acknowledging the result.
+                    if self._loader.prepare(plan) != prepared:
+                        raise TransformationError("Input inventory changed.")
+                    consumer.finish()
+                    return rows
+                finally:
+                    connection.close()
+        except (TransformationError, PersistenceError):
+            raise
+        except Exception:
+            raise TransformationError("Local SQL transformation failed.") from None
+
+    def _deliver(
+        self, connection: Connection, plan: TransformationPlan, consumer: ResultConsumer
+    ) -> int:
+        description = connection.description
+        if description is None:
+            raise TransformationError("Transformation returned no tabular schema.")
+        actual = [(item[0], str(item[1]).replace(", ", ",")) for item in description]
+        expected = [(column.name, column.duckdb_type()) for column in plan.columns]
+        if actual != expected:
+            raise TransformationError("Output schema differs from the declared schema.")
+        validator = ValidationEngine(plan)
+        fields = [(c.name, self._codec.sql_type(c.sql_type)) for c in plan.columns]
+        schema = self._arrow.schema(fields)
+        consumer.begin(
+            tuple(ResultColumn(c.name, c.sql_type) for c in plan.columns),
+            ResultFormat.ARROW_STREAM,
+        )
+        reader_factory = getattr(connection, "to_arrow_reader", None)
+        if reader_factory is None:
+            reader = connection.arrow(4096)
+        else:
+            reader = cast(Reader, reader_factory(4096))
+        try:
+            for chunk, incoming in enumerate(reader):
+                batch = incoming.cast(schema, safe=True)
+                validator.accept_columns(batch.num_rows, partial(_column_values, batch))
+                sink = self._arrow.BufferOutputStream()
+                with self._ipc.new_stream(sink, schema) as writer:
+                    writer.write_batch(batch)
+                data = sink.getvalue().to_pybytes()
+                if len(data) > self._codec.max_part_bytes:
+                    raise TransformationError("Transformation part exceeds byte limit.")
+                blocks = iter((data,))
+                consumer.consume_part(chunk, 0, blocks)
+                if next(blocks, None) is not None:
+                    raise TransformationError("Consumer did not drain the delivery.")
+        finally:
+            reader.close()
+        validator.finish()
+        return validator.rows
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\files.py
+================================================================================
+
+"""Filesystem primitives for a protected single-writer workspace."""
+
+import json
+import os
+from hashlib import sha256
+from pathlib import Path
+from typing import cast
+
+from centra.domain.dataset import PersistenceError
+
+
+def safe_path(path: Path) -> Path:
+    """Reject existing symbolic links and Windows junctions in all ancestors."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise PersistenceError("An absolute canonical path is required.")
+    for item in (*reversed(path.parents), path):
+        if item.is_symlink() or item.is_junction():
+            raise PersistenceError("Linked storage paths are not permitted.")
+    return path
+
+
+def storage_root(workspace: Path) -> Path:
+    root = safe_path(workspace).resolve()
+    if any(character in str(root) for character in "*?[]"):
+        raise PersistenceError("Workspace must not contain glob characters.")
+    code = Path(__file__).resolve().parents[4]
+    if root == code or root in code.parents or code in root.parents:
+        raise PersistenceError("Workspace overlaps protected source.")
+    return root
+
+
+def file_digest(path: Path) -> str:
+    checksum = sha256()
+    with safe_path(path).open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def sync_file(path: Path) -> None:
+    with safe_path(path).open("rb+") as stream:
+        os.fsync(stream.fileno())
+
+
+def write_json(path: Path, value: object) -> None:
+    """Write exclusively inside an unpublished directory and flush content."""
+    with safe_path(path).open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(value, stream, sort_keys=True, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def read_json(path: Path) -> dict[str, object]:
+    with safe_path(path).open("rb") as stream:
+        raw = stream.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise PersistenceError("Metadata exceeds configured limit.")
+    try:
+        result: object = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise PersistenceError("Invalid metadata encoding.") from None
+    if not isinstance(result, dict):
+        raise PersistenceError("Invalid metadata object.")
+    return cast(dict[str, object], result)
+
+
+def integer(value: object) -> int:
+    if type(value) is not int:
+        raise PersistenceError("Invalid metadata integer.")
+    return value
+
+
+def text(value: object) -> str:
+    if not isinstance(value, str):
+        raise PersistenceError("Invalid metadata text.")
+    return value
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\local_sources.py
+================================================================================
+
+"""Load only explicitly approved local inputs and verified Parquet snapshots."""
+
+import csv
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+from time import perf_counter
+from typing import Protocol
+
+from centra.domain.transformation import (
+    LocalSource,
+    SnapshotSource,
+    TransformationError,
+    TransformationPlan,
+)
+from centra.infrastructure.persistence.dataset_repository import LocalDatasetRepository
+from centra.infrastructure.persistence.files import file_digest, safe_path, storage_root
+
+_MAX_FILE_BYTES = 256 * 1024 * 1024
+_MAX_CSV_ROWS = 1_000_000
+_LOG = logging.getLogger("centra")
+
+
+class SourceConnection(Protocol):
+    def execute(
+        self, query: str, parameters: Sequence[object] | None = None
+    ) -> object: ...
+
+
+def literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def quote(name: str) -> str:
+    """Identifiers have already been validated by the domain contract."""
+    return '"' + name + '"'
+
+
+class LocalSourceLoader:
+    def __init__(self, workspace: Path, repository: LocalDatasetRepository) -> None:
+        self._inputs = safe_path(storage_root(workspace) / "inputs")
+        self._repository = repository
+
+    def _local(self, source: LocalSource) -> Path:
+        path = safe_path(self._inputs / source.filename)
+        if not path.is_file():
+            raise TransformationError("Approved local input is missing.")
+        if path.stat().st_size > _MAX_FILE_BYTES:
+            raise TransformationError("Local input exceeds file size limit.")
+        if file_digest(path) != source.sha256:
+            raise TransformationError("Local input digest mismatch.")
+        return path
+
+    def prepare(self, plan: TransformationPlan) -> tuple[tuple[Path, ...], ...]:
+        paths: list[tuple[Path, ...]] = []
+        for source in plan.sources:
+            if isinstance(source, SnapshotSource):
+                paths.append(self._repository.parquet_paths(source.snapshot))
+            else:
+                paths.append((self._local(source),))
+        return tuple(paths)
+
+    def allowed_paths(
+        self, plan: TransformationPlan, prepared: tuple[tuple[Path, ...], ...]
+    ) -> list[str]:
+        """Grant only exact verified input paths."""
+        return [
+            str(path)
+            for _, paths in zip(plan.sources, prepared, strict=True)
+            for path in paths
+        ]
+
+    def load(
+        self,
+        connection: SourceConnection,
+        plan: TransformationPlan,
+        prepared: tuple[tuple[Path, ...], ...],
+    ) -> None:
+        for source, paths in zip(plan.sources, prepared, strict=True):
+            started = perf_counter()
+            _LOG.info(
+                "LOCAL_SOURCE_START; ALIAS=%s",
+                source.alias,
+                extra={"event": "transformation.source_start"},
+            )
+            if isinstance(source, LocalSource) and source.format == "csv":
+                self._csv(connection, source, paths[0])
+            else:
+                path_list = ", ".join(literal(str(path)) for path in paths)
+                connection.execute(
+                    f"CREATE TEMP VIEW {quote(source.alias)} AS "
+                    f"SELECT * FROM read_parquet([{path_list}])"
+                )
+            _LOG.info(
+                "LOCAL_SOURCE_LOADED; ALIAS=%s; SECONDS=%.2f",
+                source.alias,
+                perf_counter() - started,
+                extra={"event": "transformation.source_loaded"},
+            )
+
+    @staticmethod
+    def _csv(connection: SourceConnection, source: LocalSource, path: Path) -> None:
+        # Validate the CSV contract without per-row database calls.
+        with safe_path(path).open(encoding="utf-8-sig", newline="") as stream:
+            records = csv.reader(stream, delimiter=source.delimiter, strict=True)
+            if next(records, None) != list(source.columns):
+                raise TransformationError("Local CSV header mismatch.")
+            for count, row in enumerate(records, start=1):
+                if len(row) != len(source.columns):
+                    raise TransformationError("Local CSV row width mismatch.")
+                if count > _MAX_CSV_ROWS:
+                    raise TransformationError("Local CSV exceeds row limit.")
+        fields = ", ".join(literal(name) + ": 'VARCHAR'" for name in source.columns)
+        connection.execute(
+            f"CREATE TEMP TABLE {quote(source.alias)} AS SELECT * FROM read_csv("
+            + literal(str(path))
+            + ", auto_detect=false, header=true, delim="
+            + literal(source.delimiter)
+            + ", columns={"
+            + fields
+            + "}, quote='\"', escape='\"', nullstr="
+            + literal("\\N")
+            + ", allow_quoted_nulls=true, strict_mode=true, "
+            "ignore_errors=false, null_padding=false)"
+        )
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\parquet_repository.py
+================================================================================
+
+"""Convert verified delivery units to provisional, typed Parquet files."""
+
+from __future__ import annotations
+
+import csv
+import re
+from collections.abc import Iterator, Sequence
+from importlib import import_module
+from io import TextIOWrapper
+from pathlib import Path
+from tempfile import TemporaryFile
+from typing import IO, Protocol, cast
+
+from centra.application.ports.query_executor import ResultColumn, ResultFormat
+from centra.domain.dataset import PersistenceError, digest
+from centra.infrastructure.persistence.files import safe_path
+
+
+class Field(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def type(self) -> object: ...
+
+
+class Schema(Protocol):
+    def __iter__(self) -> Iterator[Field]: ...
+
+    @property
+    def names(self) -> list[str]: ...
+
+    def equals(self, other: Schema, *, check_metadata: bool) -> bool: ...
+
+    def serialize(self) -> Buffer: ...
+
+
+class Buffer(Protocol):
+    def to_pybytes(self) -> bytes: ...
+
+
+class Batch(Protocol):
+    @property
+    def columns(self) -> Sequence[object]: ...
+
+    @property
+    def num_rows(self) -> int: ...
+
+    def validate(self, *, full: bool) -> None: ...
+
+
+class Reader(Protocol):
+    @property
+    def schema(self) -> Schema: ...
+
+    def __iter__(self) -> Iterator[Batch]: ...
+
+    def close(self) -> None: ...
+
+
+class Writer(Protocol):
+    def write_batch(self, batch: Batch) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class ParquetFile(Protocol):
+    @property
+    def schema_arrow(self) -> Schema: ...
+
+    def iter_batches(self, *, batch_size: int) -> Iterator[Batch]: ...
+
+    def close(self) -> None: ...
+
+
+class Arrow(Protocol):
+    def type_for_alias(self, name: str) -> object: ...
+
+    def decimal128(self, precision: int, scale: int) -> object: ...
+
+    def timestamp(self, unit: str, tz: str | None = None) -> object: ...
+
+    def schema(self, fields: Sequence[tuple[str, object]]) -> Schema: ...
+
+    def array(self, values: Sequence[str | None], *, type: object) -> object: ...
+
+    def record_batch(self, arrays: Sequence[object], *, schema: Schema) -> Batch: ...
+
+
+class Compute(Protocol):
+    def cast(self, arr: object, target_type: object, *, safe: bool) -> object: ...
+
+
+class IPC(Protocol):
+    def open_stream(self, source: IO[bytes]) -> Reader: ...
+
+
+class Parquet(Protocol):
+    def ParquetWriter(
+        self, where: str, schema: Schema, *, compression: str
+    ) -> Writer: ...
+
+    def ParquetFile(self, source: str) -> ParquetFile: ...
+
+
+_TYPES = {
+    "STRING": "string",
+    "BOOLEAN": "bool",
+    "TINYINT": "int8",
+    "SMALLINT": "int16",
+    "INT": "int32",
+    "INTEGER": "int32",
+    "BIGINT": "int64",
+    "FLOAT": "float32",
+    "DOUBLE": "float64",
+    "DATE": "date32",
+    "BINARY": "binary",
+}
+
+
+class ParquetRepository:
+    """Provide bounded writers and verify every persisted row group."""
+
+    def __init__(self, *, max_part_bytes: int, csv_empty_as_null: bool = False) -> None:
+        if type(max_part_bytes) is not int or max_part_bytes <= 0:
+            raise PersistenceError("Invalid part size limit.")
+        if type(csv_empty_as_null) is not bool:
+            raise PersistenceError("Invalid CSV null policy.")
+        self.max_part_bytes = max_part_bytes
+        self.csv_empty_as_null = csv_empty_as_null
+        try:
+            self.arrow = cast(Arrow, import_module("pyarrow"))
+            self.compute = cast(Compute, import_module("pyarrow.compute"))
+            self.ipc = cast(IPC, import_module("pyarrow.ipc"))
+            self.parquet = cast(Parquet, import_module("pyarrow.parquet"))
+        except ImportError:
+            raise PersistenceError(
+                "Authorized PyArrow installation is required."
+            ) from None
+
+    @property
+    def policy(self) -> str:
+        return f"parquet-v1:{self.csv_empty_as_null}:{self.max_part_bytes}"
+
+    def sql_type(self, value: str) -> object:
+        value = value.upper().strip()
+        if value in _TYPES:
+            return self.arrow.type_for_alias(_TYPES[value])
+        if match := re.fullmatch(r"DECIMAL\(\s*(\d+),\s*(\d+)\s*\)", value):
+            precision, scale = map(int, match.groups())
+            if 1 <= precision <= 38 and 0 <= scale <= precision:
+                return self.arrow.decimal128(precision, scale)
+        if value == "TIMESTAMP":
+            return self.arrow.timestamp("us", "UTC")
+        if value == "TIMESTAMP_NTZ":
+            return self.arrow.timestamp("us")
+        raise PersistenceError("Unsupported SQL column type.")
+
+    def consumer(self, path: Path) -> ParquetConsumer:
+        return ParquetConsumer(self, path)
+
+    def inspect(self, path: Path) -> tuple[int, str]:
+        """Validate readable data and return row count plus physical schema hash."""
+        try:
+            reader = self.parquet.ParquetFile(str(safe_path(path)))
+            try:
+                rows = 0
+                for batch in reader.iter_batches(batch_size=4096):
+                    batch.validate(full=True)
+                    rows += batch.num_rows
+                return rows, digest(reader.schema_arrow.serialize().to_pybytes())
+            finally:
+                reader.close()
+        except Exception:
+            raise PersistenceError("Parquet verification failed.") from None
+
+
+class ParquetConsumer:
+    """Implement ResultConsumer; finishing never makes a dataset visible."""
+
+    def __init__(self, repository: ParquetRepository, path: Path) -> None:
+        self._repository = repository
+        self._path = safe_path(path)
+        self._schema: Schema | None = None
+        self._types: list[object] = []
+        self._decimals: dict[int, tuple[int, int]] = {}
+        self._format: ResultFormat | None = None
+        self._writer: Writer | None = None
+        self._next_chunk = 0
+        self.finished = False
+
+    def begin(
+        self, columns: tuple[ResultColumn, ...], result_format: ResultFormat
+    ) -> None:
+        if self._schema is not None or self.finished:
+            raise PersistenceError("Consumer already started.")
+        if result_format not in (ResultFormat.CSV, ResultFormat.ARROW_STREAM):
+            raise PersistenceError("Unsupported persistence encoding.")
+        names = [column.name for column in columns]
+        if not names or any(not name for name in names):
+            raise PersistenceError("Invalid column names.")
+        if len({name.casefold() for name in names}) != len(names):
+            raise PersistenceError("Duplicate column names.")
+        self._types = [
+            self._repository.sql_type(column.type_text) for column in columns
+        ]
+        for index, column in enumerate(columns):
+            if match := re.fullmatch(
+                r"DECIMAL\(\s*(\d+),\s*(\d+)\s*\)",
+                column.type_text.upper().strip(),
+            ):
+                precision, scale = map(int, match.groups())
+                self._decimals[index] = (precision, scale)
+        if result_format == ResultFormat.CSV and any(
+            column.type_text.upper().strip() in {"BINARY", "TIMESTAMP", "TIMESTAMP_NTZ"}
+            for column in columns
+        ):
+            raise PersistenceError("Use Arrow for binary and timestamp columns.")
+        self._schema = self._repository.arrow.schema(
+            list(zip(names, self._types, strict=True))
+        )
+        self._format = result_format
+        try:
+            self._writer = self._repository.parquet.ParquetWriter(
+                str(self._path), self._schema, compression="snappy"
+            )
+        except Exception:
+            raise PersistenceError("Could not start Parquet writer.") from None
+
+    def consume_part(
+        self, chunk_index: int, part_index: int, blocks: Iterator[bytes]
+    ) -> None:
+        if self._writer is None or self._schema is None:
+            raise PersistenceError("Consumer not active.")
+        # Current approved executor emits exactly one delivery part per chunk.
+        if chunk_index != self._next_chunk or part_index != 0:
+            raise PersistenceError("Unexpected delivery order.")
+        with TemporaryFile(mode="w+b", dir=self._path.parent) as spool:
+            total = 0
+            for block in blocks:
+                total += len(block)
+                if total > self._repository.max_part_bytes:
+                    raise PersistenceError("Delivery exceeds part size limit.")
+                spool.write(block)
+            spool.seek(0)
+            try:
+                if self._format == ResultFormat.CSV:
+                    self._csv(spool, self._schema, self._writer)
+                else:
+                    self._arrow(spool, self._schema, self._writer)
+            except PersistenceError:
+                raise
+            except Exception:
+                raise PersistenceError(
+                    "Could not convert delivery to Parquet."
+                ) from None
+        self._next_chunk += 1
+
+    def _csv(self, spool: IO[bytes], schema: Schema, writer: Writer) -> None:
+        with TextIOWrapper(spool, encoding="utf-8", newline="") as stream:
+            records = csv.reader(stream, strict=True)
+            if self._next_chunk == 0 and next(records, None) != schema.names:
+                raise PersistenceError("CSV header mismatch.")
+            rows: list[list[str | None]] = []
+            for record in records:
+                if len(record) != len(self._types):
+                    raise PersistenceError("CSV row width mismatch.")
+                if "" in record and not self._repository.csv_empty_as_null:
+                    raise PersistenceError("CSV empty/null ambiguity; use Arrow.")
+                for index, (precision, scale) in self._decimals.items():
+                    value = record[index]
+                    if value:
+                        self._validate_decimal(value, precision, scale)
+                rows.append([value if value != "" else None for value in record])
+                if len(rows) == 4096:
+                    self._write_rows(rows, schema, writer)
+                    rows.clear()
+            if rows:
+                self._write_rows(rows, schema, writer)
+
+    @staticmethod
+    def _validate_decimal(value: str, precision: int, scale: int) -> None:
+        """Reject any implicit precision loss before invoking Arrow conversion."""
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value, flags=re.ASCII) is None:
+            raise PersistenceError("Invalid decimal representation.")
+        integral, _, fraction = value.lstrip("+-").partition(".")
+        if len(integral.lstrip("0")) > precision - scale or len(fraction) > scale:
+            raise PersistenceError("Decimal precision or scale exceeded.")
+
+    def _write_rows(
+        self, rows: list[list[str | None]], schema: Schema, writer: Writer
+    ) -> None:
+        arrow = self._repository.arrow
+        arrays = [
+            self._repository.compute.cast(
+                arrow.array(
+                    [row[index] for row in rows], type=arrow.type_for_alias("string")
+                ),
+                target,
+                safe=True,
+            )
+            for index, target in enumerate(self._types)
+        ]
+        batch = arrow.record_batch(arrays, schema=schema)
+        batch.validate(full=True)
+        writer.write_batch(batch)
+
+    def _arrow(self, spool: IO[bytes], schema: Schema, writer: Writer) -> None:
+        reader = self._repository.ipc.open_stream(spool)
+        try:
+            # The SQL manifest declares types, not nullability. Its canonical
+            # schema uses nullable fields; normalize only top-level nullability.
+            arrow = self._repository.arrow
+            incoming = arrow.schema(
+                [(field.name, field.type) for field in reader.schema]
+            )
+            if not schema.equals(incoming, check_metadata=False):
+                raise PersistenceError("Arrow physical schema mismatch.")
+            for batch in reader:
+                batch.validate(full=True)
+                # Reuse the arrays without casting values; the writer keeps
+                # the same canonical schema across all chunks.
+                normalized = arrow.record_batch(batch.columns, schema=schema)
+                normalized.validate(full=True)
+                writer.write_batch(normalized)
+        finally:
+            reader.close()
+
+    def finish(self) -> None:
+        if self._writer is None:
+            raise PersistenceError("Consumer not active.")
+        self.close()
+        self.finished = True
+
+    def close(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                raise PersistenceError("Could not close Parquet writer.") from None
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\pipeline_repository.py
+================================================================================
+
+"""Persist the immutable plan and its pending runs in one SQLite transaction."""
+
+import json
+from uuid import UUID
+
+from centra.domain.dataset import PersistenceError
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.pipeline import (
+    InitiativeSpec,
+    OrchestrationError,
+    PipelinePlan,
+    PipelineStep,
+)
+from centra.infrastructure.persistence.files import text
+from centra.infrastructure.persistence.state_repository import (
+    LocalStateRepository,
+    _encode,
+)
+
+_MAX_PLAN_BYTES = 4 * 1024 * 1024
+
+
+def _encode_plan(plan: PipelinePlan) -> str:
+    payload = json.dumps(
+        {
+            "version": 1,
+            "pipeline_id": str(plan.pipeline_id),
+            "steps": [
+                {
+                    "name": step.spec.name,
+                    "revision": step.spec.revision,
+                    "dependencies": list(step.spec.dependencies),
+                    "run_id": str(step.run_id),
+                }
+                for step in plan.steps
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if len(payload.encode("ascii")) > _MAX_PLAN_BYTES:
+        raise PersistenceError("Pipeline metadata exceeds limit.")
+    return payload
+
+
+def _decode_step(raw: object) -> PipelineStep:
+    if not isinstance(raw, dict):
+        raise PersistenceError("Invalid pipeline step metadata.")
+    dependencies = raw["dependencies"]
+    if not isinstance(dependencies, list):
+        raise PersistenceError("Invalid pipeline dependency metadata.")
+    return PipelineStep(
+        InitiativeSpec(
+            text(raw["name"]),
+            text(raw["revision"]),
+            tuple(text(name) for name in dependencies),
+        ),
+        UUID(text(raw["run_id"])),
+    )
+
+
+def _decode_plan(raw: object) -> PipelinePlan:
+    payload = text(raw)
+    if len(payload.encode("utf-8")) > _MAX_PLAN_BYTES:
+        raise PersistenceError("Pipeline metadata exceeds limit.")
+    try:
+        value: object = json.loads(payload)
+        if not isinstance(value, dict):
+            raise PersistenceError("Invalid pipeline metadata object.")
+        steps = value["steps"]
+        if not isinstance(steps, list):
+            raise PersistenceError("Invalid pipeline inventory.")
+        plan = PipelinePlan(
+            UUID(text(value["pipeline_id"])),
+            tuple(_decode_step(step) for step in steps),
+        )
+        if _encode_plan(plan) != payload:
+            raise PersistenceError("Noncanonical or unsupported pipeline metadata.")
+    except (ValueError, KeyError, RecursionError, OrchestrationError):
+        raise PersistenceError("Invalid persisted pipeline metadata.") from None
+    return plan
+
+
+class LocalPipelineRepository(LocalStateRepository):
+    """Extend existing state storage without replacing its schema or contracts."""
+
+    def create_plan(self, plan: PipelinePlan, initial: tuple[RunSnapshot, ...]) -> None:
+        if tuple((run.run_id, run.initiative_name) for run in initial) != tuple(
+            (step.run_id, step.spec.name) for step in plan.steps
+        ):
+            raise PersistenceError("Pipeline initial state inventory differs.")
+        if any(run.status is not RunStatus.PENDING for run in initial):
+            raise PersistenceError("Pipeline initial states must be pending.")
+        payload = _encode_plan(plan)
+        rows = [(str(run.run_id), _encode(run)) for run in initial]
+        with self._connection(create=True) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS runs ("
+                "run_id TEXT PRIMARY KEY NOT NULL, snapshot TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pipelines ("
+                "pipeline_id TEXT PRIMARY KEY NOT NULL, plan TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO pipelines (pipeline_id, plan) VALUES (?, ?)",
+                (str(plan.pipeline_id), payload),
+            )
+            connection.executemany(
+                "INSERT INTO runs (run_id, snapshot) VALUES (?, ?)", rows
+            )
+
+    def load_plan(self, pipeline_id: UUID) -> PipelinePlan | None:
+        if not self._path().exists():
+            return None
+        with self._connection(create=False) as connection:
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipelines'"
+            ).fetchone()
+            if table is None:
+                return None
+            row = connection.execute(
+                "SELECT plan FROM pipelines WHERE pipeline_id = ?", (str(pipeline_id),)
+            ).fetchone()
+        if row is None:
+            return None
+        plan = _decode_plan(row[0])
+        if plan.pipeline_id != pipeline_id:
+            raise PersistenceError("Persisted pipeline identity mismatch.")
+        return plan
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\planchon_hybrid_inputs.py
+================================================================================
+
+"""Preflight the actual CSV contract without logging individual values."""
+
+import csv
+import re
+from datetime import date
+from pathlib import Path
+
+from centra.domain.dataset import PersistenceError
+from centra.domain.planchon import PlanchonDefinition, PlanchonError
+from centra.domain.planchon_hybrid import (
+    CENTRALIZADO,
+    NUMERIC_COLUMNS,
+    build_definition,
+)
+from centra.domain.transformation import LocalSource
+from centra.infrastructure.persistence.files import file_digest, safe_path, storage_root
+
+MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_ROWS = 1_000_000
+
+_NUMERIC = re.compile(r"[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?")
+
+
+def _identifier(value: str) -> str:
+    if (
+        not value
+        or value in ("\\N", "NULL")
+        or value != value.strip()
+        or len(value) > 128
+        or any(ord(char) < 32 for char in value)
+    ):
+        raise PlanchonError("Invalid PLANCHON identifier.")
+    return value
+
+
+class HybridPlanchonInputs:
+    def __init__(self, workspace: Path) -> None:
+        self._root = safe_path(storage_root(workspace) / "inputs")
+
+    def _path(self, name: str) -> Path:
+        path = safe_path(self._root / name)
+        if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+            raise PlanchonError("PLANCHON input missing or exceeds size limit.")
+        return path
+
+    def pin(
+        self,
+        source_revision: str,
+        *,
+        remote_sql: str,
+        local_sql: str,
+        centralizado_only: bool = True,
+    ) -> PlanchonDefinition:
+        """Pin only these two inputs after explicit caller authorization."""
+        try:
+            return build_definition(
+                file_digest(self._path("INF_PLANCHON.csv")),
+                file_digest(self._path("DIAS_NO_UTILES.csv")),
+                source_revision,
+                remote_sql=remote_sql,
+                local_sql=local_sql,
+                centralizado_only=centralizado_only,
+            )
+        except (OSError, PersistenceError):
+            raise PlanchonError("Unable to pin PLANCHON inputs.") from None
+
+    def _rows(
+        self, source: LocalSource, *, centralizado_only: bool = False
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        ids: dict[str, None] = {}
+        analysts: dict[str, None] = {}
+        path = self._path(source.filename)
+        if file_digest(path) != source.sha256:
+            raise PlanchonError("PLANCHON input digest differs.")
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, delimiter=";", strict=True)
+            if next(reader, None) != list(source.columns):
+                raise PlanchonError("PLANCHON input header differs.")
+            for count, row in enumerate(reader, 1):
+                if count > MAX_ROWS or len(row) != len(source.columns):
+                    raise PlanchonError("PLANCHON input width or row limit violated.")
+                values = dict(zip(source.columns, row, strict=True))
+                if source.filename == "INF_PLANCHON.csv":
+                    if centralizado_only and values["CENTROATENCION"] != CENTRALIZADO:
+                        continue
+                    key = _identifier(values["NUMOPORTUNIDAD"])
+                    analyst = values["MATANALISTA"]
+                    if analyst not in ("", "\\N"):
+                        analysts[_identifier(analyst)] = None
+                    for name in NUMERIC_COLUMNS:
+                        value = values[name]
+                        if value not in ("", "\\N") and not _NUMERIC.fullmatch(value):
+                            raise PlanchonError(
+                                f"PLANCHON numeric precision or format invalid: "
+                                f"column={name}, row={count}."
+                            )
+                else:
+                    key = values["FECHA"]
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", key):
+                        raise PlanchonError("Invalid PLANCHON calendar date format.")
+                    try:
+                        date.fromisoformat(key)
+                    except ValueError:
+                        raise PlanchonError("Invalid PLANCHON calendar date.") from None
+                if key in ids:
+                    raise PlanchonError("Duplicate PLANCHON input key.")
+                ids[key] = None
+        if file_digest(path) != source.sha256:
+            raise PlanchonError("PLANCHON input changed during reading.")
+        return tuple(ids), tuple(analysts)
+
+    def read(
+        self, definition: PlanchonDefinition
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        try:
+            ids, analysts = self._rows(
+                definition.universe, centralizado_only=definition.centralizado_only
+            )
+            self._rows(definition.calendar)
+            if not ids or not analysts:
+                raise PlanchonError("PLANCHON requires opportunities and analyst keys.")
+            return ids, analysts
+        except (OSError, UnicodeError, csv.Error, PersistenceError):
+            raise PlanchonError("Unable to read pinned PLANCHON inputs.") from None
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\scrm_inputs.py
+================================================================================
+
+"""Read and verify SCRM local input files."""
+
+import csv
+from pathlib import Path
+
+from centra.domain.scrm import ScrmError
+from centra.domain.transformation import LocalSource
+from centra.infrastructure.persistence.files import file_digest, safe_path
+
+MAX_FILE_BYTES = 256 * 1024 * 1024
+
+
+MAX_ROWS = 1_000_000
+
+
+def checked_key(value: str) -> str:
+    if (
+        not value
+        or value in ("\\N", "NULL")
+        or value != value.strip()
+        or len(value) > 128
+        or any(ord(char) < 32 for char in value)
+    ):
+        raise ScrmError("Invalid SCRM identifier.")
+    return value
+
+
+def read_source(
+    root: Path, alias: str, filename: str, columns: tuple[str, ...]
+) -> tuple[LocalSource, tuple[str, ...], tuple[str, ...]]:
+    path = safe_path(root / filename)
+    if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+        raise ScrmError("SCRM input missing or exceeds size limit.")
+    source = LocalSource(alias, filename, file_digest(path), "csv", columns, ";")
+    ids: dict[str, None] = {}
+    members: dict[str, None] = {}
+    dates: set[str] = set()
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, delimiter=";", strict=True)
+        if next(reader, None) != list(columns):
+            raise ScrmError("SCRM input header differs.")
+        for count, row in enumerate(reader, 1):
+            if count > MAX_ROWS or len(row) != len(columns):
+                raise ScrmError("SCRM input width or row limit violated.")
+            if alias == "scrm_src_raw":
+                key = checked_key(row[0])
+                if key in ids:
+                    raise ScrmError("Duplicate SCRM opportunity.")
+                ids[key] = None
+                for index in (
+                    columns.index("MATANALISTA"),
+                    columns.index("MATVENDEDOR"),
+                ):
+                    value = row[index]
+                    if value not in ("", "\\N"):
+                        members[checked_key(value)] = None
+            elif alias == "dias_no_utiles_src":
+                if row[0] in dates:
+                    raise ScrmError("Duplicate SCRM calendar date.")
+                dates.add(row[0])
+    if file_digest(path) != source.sha256:
+        raise ScrmError("SCRM input changed during reading.")
+    return source, tuple(ids), tuple(members)
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\state_repository.py
+================================================================================
+
+"""Store run states transactionally in a local standard-library SQLite database."""
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID
+
+from centra.domain.dataset import PersistenceError
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.exceptions import DomainError
+from centra.infrastructure.persistence.files import safe_path, storage_root, text
+
+_MAX_SNAPSHOT_BYTES = 16_384
+
+
+def _encode(snapshot: RunSnapshot) -> str:
+    payload = json.dumps(
+        {
+            "version": 1,
+            "run_id": str(snapshot.run_id),
+            "initiative_name": snapshot.initiative_name,
+            "status": snapshot.status.value,
+            "created_at": snapshot.created_at.isoformat(),
+            "started_at": (
+                snapshot.started_at.isoformat()
+                if snapshot.started_at is not None
+                else None
+            ),
+            "finished_at": (
+                snapshot.finished_at.isoformat()
+                if snapshot.finished_at is not None
+                else None
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if len(payload.encode("ascii")) > _MAX_SNAPSHOT_BYTES:
+        raise PersistenceError("Run snapshot exceeds metadata limit.")
+    return payload
+
+
+def _optional_timestamp(value: object) -> datetime | None:
+    return None if value is None else datetime.fromisoformat(text(value))
+
+
+def _decode(raw: object) -> RunSnapshot:
+    payload = text(raw)
+    if len(payload.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:
+        raise PersistenceError("Run snapshot exceeds metadata limit.")
+    try:
+        data: object = json.loads(payload)
+        if not isinstance(data, dict):
+            raise PersistenceError("Invalid run snapshot object.")
+        snapshot = RunSnapshot(
+            UUID(text(data["run_id"])),
+            text(data["initiative_name"]),
+            RunStatus(text(data["status"])),
+            datetime.fromisoformat(text(data["created_at"])),
+            _optional_timestamp(data["started_at"]),
+            _optional_timestamp(data["finished_at"]),
+        )
+        # Canonical round-trip rejects unknown, duplicate or missing fields,
+        # unsupported versions and noncanonical timestamps/identifiers.
+        if _encode(snapshot) != payload:
+            raise PersistenceError("Noncanonical or unsupported run snapshot.")
+    except (ValueError, KeyError, RecursionError, DomainError):
+        raise PersistenceError("Invalid persisted run snapshot.") from None
+    return snapshot
+
+
+class LocalStateRepository:
+    """Persist snapshots with short, durable transactions and stale-write checks."""
+
+    def __init__(self, workspace: Path) -> None:
+        self._database = safe_path(storage_root(workspace) / "state" / "runs.sqlite3")
+
+    def _path(self) -> Path:
+        # SQLite can use companion files during transactions and recovery.
+        for suffix in ("-journal", "-wal", "-shm"):
+            safe_path(self._database.with_name(self._database.name + suffix))
+        return safe_path(self._database)
+
+    @contextmanager
+    def _connection(self, *, create: bool) -> Iterator[sqlite3.Connection]:
+        try:
+            path = self._path()
+            if create:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            # mode=rw never silently initializes a missing database on updates.
+            mode = "rwc" if create else "rw"
+            with (
+                closing(
+                    sqlite3.connect(
+                        f"{path.as_uri()}?mode={mode}", uri=True, timeout=5.0
+                    )
+                ) as connection,
+                connection,
+            ):
+                connection.execute("PRAGMA trusted_schema = OFF")
+                connection.execute("PRAGMA synchronous = FULL")
+                yield connection
+        except (OSError, sqlite3.Error):
+            raise PersistenceError("Run state storage operation failed.") from None
+
+    def create(self, snapshot: RunSnapshot) -> None:
+        if snapshot.status is not RunStatus.PENDING:
+            raise PersistenceError("New persisted runs must be pending.")
+        payload = _encode(snapshot)
+        with self._connection(create=True) as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS runs ("
+                "run_id TEXT PRIMARY KEY NOT NULL, snapshot TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO runs (run_id, snapshot) VALUES (?, ?)",
+                (str(snapshot.run_id), payload),
+            )
+
+    def load(self, run_id: UUID) -> RunSnapshot | None:
+        if not self._path().exists():
+            return None
+        with self._connection(create=False) as connection:
+            row = connection.execute(
+                "SELECT snapshot FROM runs WHERE run_id = ?", (str(run_id),)
+            ).fetchone()
+        if row is None:
+            return None
+        snapshot = _decode(row[0])
+        if snapshot.run_id != run_id:
+            raise PersistenceError("Persisted run identity mismatch.")
+        return snapshot
+
+    def update(self, expected: RunSnapshot, successor: RunSnapshot) -> None:
+        expected.validate_successor(successor)
+        before, after = _encode(expected), _encode(successor)
+        with self._connection(create=False) as connection:
+            cursor = connection.execute(
+                "UPDATE runs SET snapshot = ? WHERE run_id = ? AND snapshot = ?",
+                (after, str(expected.run_id), before),
+            )
+            if cursor.rowcount != 1:
+                raise PersistenceError("Missing or stale persisted run state.")
+
+
+================================================================================
+ARCHIVO: src\centra\infrastructure\persistence\__init__.py
+================================================================================
+
+"""Local persistence adapters for CENTRA."""
