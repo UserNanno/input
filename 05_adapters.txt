@@ -1,0 +1,116 @@
+================================================================================
+ARCHIVO: src\centra\adapters\__init__.py
+================================================================================
+
+"""Inbound adapters for CENTRA."""
+
+
+================================================================================
+ARCHIVO: src\centra\adapters\cli\commands.py
+================================================================================
+
+"""Command-line interface commands for CENTRA."""
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from centra import __version__
+from centra.infrastructure.configuration.errors import ConfigurationError
+from centra.infrastructure.configuration.loader import load_settings
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the CENTRA command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="centra",
+        description="CENTRA automation and information processing platform.",
+    )
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"CENTRA {__version__}",
+    )
+
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+    )
+
+    check_config_parser = subparsers.add_parser(
+        "check-config",
+        help="Validate the global configuration file.",
+        description="Validate configuration without initializing CENTRA.",
+    )
+
+    check_config_parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        metavar="PATH",
+        help="Path to the YAML configuration file.",
+    )
+
+    centralizado = subparsers.add_parser(
+        "actualizar-centralizado", help="Update the current Centralizado CSV."
+    )
+    centralizado.add_argument(
+        "--config", type=Path, default=Path("config/settings.yaml")
+    )
+    centralizado.add_argument("--confirm-live", action="store_true")
+    centralizado.add_argument(
+        "--completa", action="store_true", help="Refresh all sources."
+    )
+
+    dashboard = subparsers.add_parser(
+        "generar-input-dashboard", help="Generate the Centralizado dashboard CSV."
+    )
+    dashboard.add_argument("--config", type=Path, default=Path("config/settings.yaml"))
+
+    return parser
+
+
+def _check_config(config_path: Path) -> int:
+    """Validate configuration without initializing operational resources."""
+    try:
+        load_settings(config_path)
+    except ConfigurationError:
+        print(
+            "Configuration error: Unable to load or validate configuration.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print("Configuration validation: OK")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute a CENTRA command and return its exit code."""
+    parser = _build_parser()
+    arguments = parser.parse_args(argv)
+
+    if arguments.command == "actualizar-centralizado":
+        from centra.initiatives.actualizacion_centralizado.cli import run
+
+        return run(
+            arguments.config,
+            confirm_live=arguments.confirm_live,
+            complete=arguments.completa,
+        )
+    if arguments.command == "generar-input-dashboard":
+        from centra.initiatives.dashboard_seguimiento_centralizado.cli import (
+            run as run_dashboard,
+        )
+
+        return run_dashboard(arguments.config)
+    return _check_config(arguments.config)
+
+
+================================================================================
+ARCHIVO: src\centra\adapters\cli\__init__.py
+================================================================================
+
+"""Command-line interface adapter for CENTRA."""
