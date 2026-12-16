@@ -1,0 +1,1507 @@
+================================================================================
+ARCHIVO: src\centra\domain\consolidation.py
+================================================================================
+
+"""Lossless consolidation column contract."""
+
+from centra.domain.planchon_sql import OUTPUT_COLUMNS as PLANCHON_COLUMNS
+from centra.domain.scrm import OUTPUT_COLUMNS as SCRM_COLUMNS
+from centra.domain.transformation import OutputColumn, TransformationError
+
+
+def consolidation_columns() -> tuple[OutputColumn, ...]:
+    p = {column.name: column.sql_type for column in PLANCHON_COLUMNS}
+    s = {column.name: column.sql_type for column in SCRM_COLUMNS}
+    if p.keys() != s.keys():
+        raise TransformationError("Consolidation column names differ.")
+    overrides = {
+        "FLGSTATUSRECUPERADA": ("INT", "STRING", "STRING"),
+        "MTOINGRESOCALCULADOBCI": ("DECIMAL(18,2)", "DECIMAL(30,12)", "DECIMAL(30,12)"),
+    }
+    columns: list[OutputColumn] = []
+    for name, sql_type in p.items():
+        if sql_type == s[name]:
+            columns.append(OutputColumn(name, sql_type))
+        else:
+            change = overrides.get(name)
+            if change is None or change[:2] != (sql_type, s[name]):
+                raise TransformationError("Unreviewed consolidation type difference.")
+            columns.append(OutputColumn(name, change[2]))
+    return tuple(columns)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\crm.py
+================================================================================
+
+"""CRM key selection and contracts. Queries are external."""
+
+import json
+from collections.abc import Iterable, Mapping
+from datetime import date
+
+from centra.domain.transformation import OutputColumn, TransformationError
+
+KEY_COLUMNS = (
+    "NUMOPORTUNIDAD",
+    "CODINTERNOCOMPUTACIONAL",
+    "FECSOLICITUD",
+    "CODMES",
+    "DESTIPOPERACION",
+    "PRODUCTO",
+)
+
+
+FLAG_COLUMNS = (
+    OutputColumn("NUMOPORTUNIDAD", "STRING"),
+    OutputColumn("FLGNUEVASEGMENTACION", "INT"),
+)
+
+
+AUDIT_COLUMNS = (
+    OutputColumn("FEC_CARGA_REGISTRO", "TIMESTAMP_NTZ"),
+    OutputColumn("FEC_ACTUALIZACION_REGISTRO", "TIMESTAMP_NTZ"),
+)
+
+
+def crm_keys(rows: Iterable[Mapping[str, object]]) -> tuple[str, ...]:
+    """Send only exact join keys; do not trim CICs or collapse dates."""
+    keys: set[str] = set()
+    for row in rows:
+        month = row["CODMES"]
+        if month is None:
+            continue
+        if type(month) is not int:
+            raise TransformationError("Invalid CRM month type.")
+        if month < 202611:
+            continue
+        operation, product = row["DESTIPOPERACION"], row["PRODUCTO"]
+        if operation == "CREDITO CONSUMO" and product == "LIBRE DISPONIBILIDAD":
+            family = "0006"
+        elif operation == "TARJETA CREDITO NUEVA":
+            family = "TC"
+        else:
+            continue
+        cic, requested = row["CODINTERNOCOMPUTACIONAL"], row["FECSOLICITUD"]
+        if cic is None or requested is None:
+            continue
+        opportunity = row["NUMOPORTUNIDAD"]
+        if not isinstance(opportunity, str) or not isinstance(cic, str):
+            raise TransformationError("Invalid CRM identifier type.")
+        if type(requested) is not date:
+            raise TransformationError("Invalid CRM date type.")
+        keys.add(
+            json.dumps(
+                [opportunity, cic, requested.isoformat(), family],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+        )
+    return tuple(sorted(keys))
+
+
+================================================================================
+ARCHIVO: src\centra\domain\dataset.py
+================================================================================
+
+"""Immutable persistence identities and verified dataset metadata."""
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+
+
+class PersistenceError(ValueError):
+    """Report persistence failures without disclosing dataset content."""
+
+
+def digest(value: bytes) -> str:
+    return sha256(value).hexdigest()
+
+
+def plan_digest(fingerprints: Sequence[str]) -> str:
+    """Hash the complete ordered plan without storing SQL or parameters."""
+    return digest("\n".join(fingerprints).encode("ascii"))
+
+
+def check_digest(value: str) -> None:
+    if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise PersistenceError("Invalid digest.")
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetKey:
+    """Identify an immutable generation and a caller-attested source revision."""
+
+    name: str
+    generation: str
+    revision: str
+
+    def __post_init__(self) -> None:
+        for value in (self.name, self.generation):
+            if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", value) is None:
+                raise PersistenceError("Invalid dataset identity.")
+            # Windows device names remain reserved even without an extension.
+            if re.fullmatch(r"con|prn|aux|nul|com[0-9]|lpt[0-9]", value):
+                raise PersistenceError("Reserved dataset identity.")
+        check_digest(self.revision)
+
+
+@dataclass(frozen=True, slots=True)
+class Checkpoint:
+    """A whole recovered request, never an individual unverified chunk."""
+
+    index: int
+    request_digest: str
+    rows: int
+    schema_digest: str
+    file_digest: str
+
+    def __post_init__(self) -> None:
+        if type(self.index) is not int or self.index < 0:
+            raise PersistenceError("Invalid checkpoint index.")
+        if type(self.rows) is not int or self.rows < 0:
+            raise PersistenceError("Invalid checkpoint row count.")
+        for value in (self.request_digest, self.schema_digest, self.file_digest):
+            check_digest(value)
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSnapshot:
+    """A published generation with its exact ordered checkpoint inventory."""
+
+    key: DatasetKey
+    committed_at: int
+    checkpoints: tuple[Checkpoint, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.committed_at) is not int or self.committed_at < 0:
+            raise PersistenceError("Invalid publication timestamp.")
+        if not self.checkpoints:
+            raise PersistenceError("An empty extraction plan cannot be published.")
+        schema = self.checkpoints[0].schema_digest
+        for index, checkpoint in enumerate(self.checkpoints):
+            if checkpoint.index != index or checkpoint.schema_digest != schema:
+                raise PersistenceError("Inconsistent checkpoint inventory.")
+
+    @property
+    def plan_digest(self) -> str:
+        return plan_digest([item.request_digest for item in self.checkpoints])
+
+    @property
+    def rows(self) -> int:
+        return sum(checkpoint.rows for checkpoint in self.checkpoints)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\exceptions.py
+================================================================================
+
+"""Domain exceptions for CENTRA."""
+
+
+class DomainError(Exception):
+    """Base exception for domain rule violations."""
+
+
+class InvalidRunTransitionError(DomainError):
+    """Raised when a run attempts an invalid status transition."""
+
+
+class InvalidQueryParameterError(DomainError):
+    """Raised when a query parameter violates its invariants."""
+
+
+class InvalidExtractionRequestError(DomainError):
+    """Raised when an extraction request violates its invariants."""
+
+
+class InvalidExtractionResultError(DomainError):
+    """Raised when an extraction result violates its invariants."""
+
+
+================================================================================
+ARCHIVO: src\centra\domain\operational_enrichment.py
+================================================================================
+
+"""Operational enrichment contracts and selective account keys."""
+
+from collections.abc import Iterable, Mapping
+
+from centra.domain.transformation import OutputColumn, TransformationError
+
+TC_KEYS = ("NUMOPORTUNIDAD", "CODCLAVECTA", "FLGDESEMBOLSADO", "DESTIPOPERACION")
+
+
+ACCOUNT_COLUMNS = (
+    OutputColumn("CODCLAVECTA", "STRING"),
+    OutputColumn("FECACTIVACIONTARJETA", "DATE"),
+    OutputColumn("FLGCONUSO", "INT"),
+)
+
+
+TC_COLUMNS = (
+    OutputColumn("FECACTIVACIONTARJETA", "DATE"),
+    OutputColumn("FLGTCACTIVADA", "INT"),
+    OutputColumn("FLGTCUSADA", "INT"),
+    OutputColumn("MTODESEMBOLSADOTCEMITIDASACTIVADAS", "DECIMAL(18,2)"),
+    OutputColumn("MTODESEMBOLSADOTCEMITIDASUSADAS", "DECIMAL(18,2)"),
+)
+
+
+EXPERTISE_COLUMN = OutputColumn("NIVELEXPERTISEANALISTA", "STRING")
+
+
+EXCEPTION_COLUMNS = (
+    OutputColumn("FLGEXCEPCIONJORNADA", "INT"),
+    OutputColumn("DESTIPEXCEPCION", "STRING"),
+    OutputColumn("TEMPORALIDADEXCEPCION", "STRING"),
+    OutputColumn("FECINICIOVIGENCIAEXCEPCION", "TIMESTAMP_NTZ"),
+    OutputColumn("FECFINVIGENCIAEXCEPCION", "TIMESTAMP_NTZ"),
+    OutputColumn("FLGFALLBACKNBREQUIPOSOLICITUD", "INT"),
+    OutputColumn("MOTIVOFALLBACKNBREQUIPOSOLICITUD", "STRING"),
+    OutputColumn("NBREQUIPOSOLICITUDORIGINAL", "STRING"),
+)
+
+
+EXCEPTION_REQUIRED = (
+    "MATANALISTA",
+    "DESTIPEXCEPCION",
+    "TEMPORALIDADEXCEPCION",
+    "TS_INICIO_EXCEPCION",
+    "TS_FIN_EXCEPCION",
+    "NBREQUIPO_DESTINO",
+    "NBREQUIPO_PROCEDENCIA",
+)
+
+
+def account_keys(rows: Iterable[Mapping[str, object]]) -> tuple[str, ...]:
+    keys: set[str] = set()
+    for row in rows:
+        if row["FLGDESEMBOLSADO"] != 1 or row["DESTIPOPERACION"] not in (
+            "TARJETA CREDITO NUEVA",
+            "TARJETA CREDITO STOCK",
+        ):
+            continue
+        key = row["CODCLAVECTA"]
+        if key is None:
+            continue
+        if not isinstance(key, str) or not key.strip():
+            raise TransformationError("Invalid TC account identifier.")
+        keys.add(key)
+    return tuple(sorted(keys))
+
+
+================================================================================
+ARCHIVO: src\centra\domain\pipeline.py
+================================================================================
+
+"""Immutable pipeline identities and dependency inventories."""
+
+import re
+from dataclasses import dataclass
+from uuid import UUID
+
+MAX_INITIATIVES = 256
+
+
+class OrchestrationError(RuntimeError):
+    """Report an orchestration failure without including input data."""
+
+
+def validate_name(name: str) -> None:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) is None:
+        raise OrchestrationError("Invalid initiative name.")
+
+
+def validate_id(value: UUID) -> None:
+    if not isinstance(value, UUID) or value.version != 4:
+        raise OrchestrationError("Pipeline and run identities must be UUID4.")
+
+
+@dataclass(frozen=True, slots=True)
+class InitiativeSpec:
+    name: str
+    revision: str
+    dependencies: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_name(self.name)
+        if re.fullmatch(r"[a-f0-9]{64}", self.revision) is None:
+            raise OrchestrationError("Invalid initiative revision.")
+        if len(self.dependencies) > MAX_INITIATIVES:
+            raise OrchestrationError("Too many dependencies.")
+        if len(set(self.dependencies)) != len(self.dependencies):
+            raise OrchestrationError("Duplicate initiative dependency.")
+        for name in self.dependencies:
+            validate_name(name)
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineStep:
+    spec: InitiativeSpec
+    run_id: UUID
+
+    def __post_init__(self) -> None:
+        validate_id(self.run_id)
+
+
+@dataclass(frozen=True, slots=True)
+class PipelinePlan:
+    pipeline_id: UUID
+    steps: tuple[PipelineStep, ...]
+
+    def __post_init__(self) -> None:
+        validate_id(self.pipeline_id)
+        if not 1 <= len(self.steps) <= MAX_INITIATIVES:
+            raise OrchestrationError("Invalid pipeline size.")
+        names: set[str] = set()
+        ids = {self.pipeline_id}
+        for step in self.steps:
+            if step.spec.name in names or step.run_id in ids:
+                raise OrchestrationError("Duplicate pipeline step identity.")
+            if not set(step.spec.dependencies).issubset(names):
+                raise OrchestrationError(
+                    "Pipeline dependencies must precede consumers."
+                )
+            names.add(step.spec.name)
+            ids.add(step.run_id)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\planchon.py
+================================================================================
+
+"""Explicit, reviewable inputs and SQL contracts for the PLANCHON initiative."""
+
+import json
+from dataclasses import asdict, dataclass, field
+
+from centra.domain.dataset import check_digest, digest
+from centra.domain.entities.extraction_request import ExtractionRequest
+from centra.domain.transformation import (
+    LocalSource,
+    OutputColumn,
+    TransformationPlan,
+    ValidationRules,
+)
+
+
+class PlanchonError(ValueError):
+    """Report a PLANCHON failure without exposing business values."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlanchonDefinition:
+    """Caller-reviewed SQL and immutable input/source revisions, not credentials."""
+
+    universe: LocalSource
+    calendar: LocalSource
+    remote_request: ExtractionRequest
+    source_revision: str
+    local_statement: str = field(repr=False)
+    columns: tuple[OutputColumn, ...]
+    rules: ValidationRules
+    batch_size: int = 5000
+    max_age_seconds: int = 86400
+    centralizado_only: bool = False
+
+    def __post_init__(self) -> None:
+        check_digest(self.source_revision)
+        if type(self.centralizado_only) is not bool:
+            raise PlanchonError("Invalid PLANCHON center filter.")
+        if self.centralizado_only and "CENTROATENCION" not in self.universe.columns:
+            raise PlanchonError("PLANCHON center column is required.")
+        if (
+            self.universe.filename != "INF_PLANCHON.csv"
+            or self.universe.alias != "planchon_src"
+            or self.universe.format != "csv"
+            or "NUMOPORTUNIDAD" not in self.universe.columns
+        ):
+            raise PlanchonError("Invalid PLANCHON universe definition.")
+        if (
+            self.calendar.filename != "DIAS_NO_UTILES.csv"
+            or self.calendar.alias != "dias_no_habiles"
+            or self.calendar.format != "csv"
+            or not {"FECHA", "MOTIVO"}.issubset(self.calendar.columns)
+        ):
+            raise PlanchonError("Invalid PLANCHON calendar definition.")
+        if ":batch_ids" not in self.remote_request.statement or any(
+            item.name == "batch_ids" for item in self.remote_request.parameters
+        ):
+            raise PlanchonError("Reviewed remote SQL must consume the batch parameter.")
+        if type(self.batch_size) is not int or not 1 <= self.batch_size <= 5000:
+            raise PlanchonError("Invalid PLANCHON batch size.")
+        if type(self.max_age_seconds) is not int or self.max_age_seconds < 1:
+            raise PlanchonError("Invalid PLANCHON snapshot age.")
+        if (
+            OutputColumn("NUMOPORTUNIDAD", "STRING") not in self.columns
+            or "NUMOPORTUNIDAD" not in self.rules.not_null
+        ):
+            raise PlanchonError("Output must declare a non-null opportunity key.")
+        # Validate shared contracts before any extraction. The remote alias is added
+        # at execution, once its verified snapshot is available.
+        TransformationPlan(
+            self.local_statement,
+            (self.universe, self.calendar),
+            self.columns,
+            self.rules,
+        )
+
+    @property
+    def revision(self) -> str:
+        values = asdict(self)
+        if not self.centralizado_only:
+            del values["centralizado_only"]
+        payload = json.dumps(values, sort_keys=True, allow_nan=False)
+        return digest(("centra-planchon-v1:" + payload).encode("utf-8"))
+
+
+================================================================================
+ARCHIVO: src\centra\domain\planchon_hybrid.py
+================================================================================
+
+"""PLANCHON local definition using the current external SQL."""
+
+from centra.domain.entities.extraction_request import ExtractionRequest
+from centra.domain.planchon import PlanchonDefinition
+from centra.domain.planchon_sql import OUTPUT_COLUMNS
+from centra.domain.transformation import LocalSource, ValidationRules
+
+UNIVERSE_COLUMNS = tuple(
+    """NUMOPORTUNIDAD DESCAMPANIA CENTROATENCION MATANALISTA SEGMENTO NBREQUIPO
+    MTODESEMBOLSADO DESTIPEVALUACIONRIESGO FECDESEMBOLSO CANAL ESTADOSOLICITUD
+    FLGDESEMBOLSO CODMES MTOSOLICITADO MTOAPROBADO DESTIPRENTA DESTIPOPERACION
+    MOTIVORESULTADOANALISTA MOTIVOMALADERIVACION SUBMOTIVOMALADERIVACION NBRPILOTO
+    MTOSUSTENTOINGRESOS DESTIPRENTATITULARSUSTENTOINGRESOS DESTIPSUSTENTOINGRESOS
+    NBRDIVISAMTOOFERTADO MTOOFERTADO NBRDIVISA RESPUESTACDA NBRDIVISACEM MTOCEM
+    NBRDIVISACEMANALISTA MTOCEMANALISTA TASAEFECTIVAANUAL DESTIPEVALUACIONRIESGOSF
+    DESCAMPANIASF NIVELRIESGOSOLICITUD NBRDIVISAINGRESOVERIFICADO
+    MTOINGRESOVERIFICADO""".split()
+)
+
+
+CALENDAR_COLUMNS = ("FECHA", "MOTIVO")
+
+
+NUMERIC_COLUMNS = tuple(
+    name
+    for name in UNIVERSE_COLUMNS
+    if name.startswith("MTO") or name == "TASAEFECTIVAANUAL"
+)
+
+
+CENTRALIZADO = "CENTRALIZADO"
+
+
+def build_definition(
+    universe_sha256: str,
+    calendar_sha256: str,
+    source_revision: str,
+    *,
+    remote_sql: str,
+    local_sql: str,
+    centralizado_only: bool = True,
+) -> PlanchonDefinition:
+    """Declare a new explicit output contract; not an inferred historical schema."""
+    return PlanchonDefinition(
+        LocalSource(
+            "planchon_src",
+            "INF_PLANCHON.csv",
+            universe_sha256,
+            "csv",
+            UNIVERSE_COLUMNS,
+            ";",
+        ),
+        LocalSource(
+            "dias_no_habiles",
+            "DIAS_NO_UTILES.csv",
+            calendar_sha256,
+            "csv",
+            CALENDAR_COLUMNS,
+            ";",
+        ),
+        ExtractionRequest(remote_sql),
+        source_revision,
+        local_sql,
+        OUTPUT_COLUMNS,
+        ValidationRules(1, 1_000_000, ("NUMOPORTUNIDAD",), (("NUMOPORTUNIDAD",),)),
+        centralizado_only=centralizado_only,
+    )
+
+
+================================================================================
+ARCHIVO: src\centra\domain\planchon_sql.py
+================================================================================
+
+"""PLANCHON column contracts. SQL is defined in the initiative configuration."""
+
+from centra.domain.transformation import OutputColumn
+
+OUTPUT_COLUMNS = (
+    OutputColumn("CODMES", "INT"),
+    OutputColumn("NUMOPORTUNIDAD", "STRING"),
+    OutputColumn("CENTROATENCION", "STRING"),
+    OutputColumn("CODINTERNOCOMPUTACIONAL", "STRING"),
+    OutputColumn("CODCLAVECTA", "STRING"),
+    OutputColumn("FECSOLICITUD", "DATE"),
+    OutputColumn("FECHORSOLICITUD", "STRING"),
+    OutputColumn("MATANALISTA", "STRING"),
+    OutputColumn("NBRUNIDADORGANIZATIVAANALISTA", "STRING"),
+    OutputColumn("TIPCLASECONTRATOANALISTA", "STRING"),
+    OutputColumn("NBREQUIPOANALISTA", "STRING"),
+    OutputColumn("NBREQUIPOSOLICITUD", "STRING"),
+    OutputColumn("MATVENDEDOR", "STRING"),
+    OutputColumn("CANAL", "STRING"),
+    OutputColumn("NBRAGE", "STRING"),
+    OutputColumn("NBRUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRAREAUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRSERVUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("DESDEPARTAMENTOVENDEDOR", "STRING"),
+    OutputColumn("DESTIPOPERACION", "STRING"),
+    OutputColumn("CODPRODUCTO", "STRING"),
+    OutputColumn("PRODUCTO", "STRING"),
+    OutputColumn("DESPRODUCTO", "STRING"),
+    OutputColumn("DESCAMPANIA", "STRING"),
+    OutputColumn("DESTIPEVALUACIONRIESGO", "STRING"),
+    OutputColumn("NIVELRIESGOSOLICITUD", "STRING"),
+    OutputColumn("DESTIPETAPA", "STRING"),
+    OutputColumn("SEGMENTO", "STRING"),
+    OutputColumn("DESTIPRENTATITULAR", "STRING"),
+    OutputColumn("DESTIPRENTASOLICITUD", "STRING"),
+    OutputColumn("FLGPDH", "INT"),
+    OutputColumn("DESTIPFUENTEBCI", "STRING"),
+    OutputColumn("MTOINGRESOCALCULADOBCI", "DECIMAL(18,2)"),
+    OutputColumn("DESTIPRENTATITULARSUSTENTOINGRESOS", "STRING"),
+    OutputColumn("MTOSUSTENTOINGRESOS", "DECIMAL(18,2)"),
+    OutputColumn("DESTIPSUSTENTOINGRESOS", "STRING"),
+    OutputColumn("FECHORINICIOEVALUACION", "STRING"),
+    OutputColumn("FECHORFINEVALUACION", "STRING"),
+    OutputColumn("FECHORDESEMBOLSO", "STRING"),
+    OutputColumn("FECDESEMBOLSO", "DATE"),
+    OutputColumn("RESULTADOANALISTA", "STRING"),
+    OutputColumn("ESTADOSOLICITUD", "STRING"),
+    OutputColumn("FLGSTATUSRECUPERADA", "INT"),
+    OutputColumn("RESPUESTACDA", "STRING"),
+    OutputColumn("TASAEFECTIVAANUAL", "DECIMAL(30,12)"),
+    OutputColumn("MOTIVORESULTADOANALISTA", "STRING"),
+    OutputColumn("FLGPILOTO", "INT"),
+    OutputColumn("NBRPILOTO", "STRING"),
+    OutputColumn("FLGDENEGADAMALDERIVADA", "INT"),
+    OutputColumn("MOTIVOMALADERIVACION", "STRING"),
+    OutputColumn("SUBMOTIVOMALADERIVACION", "STRING"),
+    OutputColumn("MTODENEGADOMALDERIVADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOMALDERIVADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("NBRDIVISAORIGINAL", "STRING"),
+    OutputColumn("TC_USD_SOL", "DECIMAL(18,6)"),
+    OutputColumn("FECINICIOVIGENCIATC", "DATE"),
+    OutputColumn("FECFINVIGENCIATC", "DATE"),
+    OutputColumn("MTOSOLICITADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOSOLICITADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOAPROBADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOAPROBADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODESEMBOLSADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODESEMBOLSADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOOFERTADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOLINEASUGERIDA", "DECIMAL(18,2)"),
+    OutputColumn("MTOLINEASUGERIDASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEM", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMANALISTASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOINGRESOVERIFICADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOINGRESOVERIFICADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("FLGAPROBADO", "INT"),
+    OutputColumn("FLGDENEGADO", "INT"),
+    OutputColumn("FLGRENEGOCIADO", "INT"),
+    OutputColumn("FLGDESEMBOLSADO", "INT"),
+    OutputColumn("FLGNODESEMBOLSADO", "INT"),
+    OutputColumn("FLGRECUPERADA", "INT"),
+    OutputColumn("MTOSOLICITADORECUPERADA", "DECIMAL(18,2)"),
+    OutputColumn("MTOSOLICITADORECUPERADASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTORENEGOCIADO", "DECIMAL(18,2)"),
+    OutputColumn("MTORENEGOCIADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTONODESEMBOLSADO", "DECIMAL(18,2)"),
+    OutputColumn("MTONODESEMBOLSADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOTOTAL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOTOTALSOL", "DECIMAL(18,2)"),
+    OutputColumn("NIVELAUTONOMIA", "STRING"),
+    OutputColumn("TIEMPOATENCIONANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("BRACKETATENCIONANALISTA", "STRING"),
+    OutputColumn("BRACKETATENCIONANALISTA_ORD", "INT"),
+    OutputColumn("TIEMPOATENCIONSOLICITUDANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("BRACKETATENCIONSOLICITUDANALISTA", "STRING"),
+    OutputColumn("BRACKETATENCIONSOLICITUDANALISTA_ORD", "INT"),
+    OutputColumn("HORFINEVALUACION", "INT"),
+    OutputColumn("NUMDIAFINEVALUACION", "INT"),
+    OutputColumn("NUMSEMANAMESFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION_ORD", "INT"),
+    OutputColumn("NUMDIA", "INT"),
+    OutputColumn("FLGDIAUTIL", "STRING"),
+    OutputColumn("PESODIAUTIL", "DECIMAL(3,1)"),
+    OutputColumn("ACUMULADOMENSUALDIAUTIL", "DECIMAL(5,1)"),
+)
+
+
+REMOTE_COLUMNS: tuple[OutputColumn, ...] = (
+    OutputColumn("CODMES", "INT"),
+    OutputColumn("CODINTERNOCOMPUTACIONAL", "STRING"),
+    OutputColumn("CODCLAVECTA", "STRING"),
+    OutputColumn("FECSOLICITUD", "DATE"),
+    OutputColumn("FECHORSOLICITUD", "STRING"),
+    OutputColumn("CODMATRICULACOLABORADORVENDEDOR", "STRING"),
+    OutputColumn("CANAL", "STRING"),
+    OutputColumn("NBRAGE", "STRING"),
+    OutputColumn("NBRUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRAREAUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRSERVUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("DESDEPARTAMENTOVENDEDOR", "STRING"),
+    OutputColumn("CODPRODUCTO", "STRING"),
+    OutputColumn("PRODUCTO", "STRING"),
+    OutputColumn("DESPRODUCTO", "STRING"),
+    OutputColumn("DESCAMPANIA", "STRING"),
+    OutputColumn("DESTIPEVALUACIONRIESGO", "STRING"),
+    OutputColumn("SEGMENTO", "STRING"),
+    OutputColumn("DESTIPRENTA", "STRING"),
+    OutputColumn("FECHORINICIOEVALUACION", "STRING"),
+    OutputColumn("FECHORFINEVALUACION", "STRING"),
+    OutputColumn("FECDESEMBOLSO", "DATE"),
+    OutputColumn("MTOAPROBADO", "DECIMAL(18,2)"),
+    OutputColumn("TIEMPOATENCIONANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("TIEMPOATENCIONSOLICITUDANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("HORFINEVALUACION", "INT"),
+    OutputColumn("NUMDIAFINEVALUACION", "INT"),
+    OutputColumn("NUMSEMANAMESFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION_ORD", "INT"),
+    OutputColumn("CODSOLICITUD", "STRING"),
+)
+
+
+ANALYST_COLUMNS: tuple[OutputColumn, ...] = (
+    OutputColumn("MATORGANICO", "STRING"),
+    OutputColumn("FECDIA", "DATE"),
+    OutputColumn("NBRUNIDADORGANIZATIVA", "STRING"),
+    OutputColumn("TIPCLASECONTRATOCOLABORADOR", "STRING"),
+)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\scrm.py
+================================================================================
+
+"""SCRM input and output contracts."""
+
+from centra.domain.transformation import OutputColumn
+
+
+class ScrmError(ValueError):
+    """Report failures without including opportunity or collaborator values."""
+
+
+SCRM_COLUMNS = (
+    "NUMOPORTUNIDAD",
+    "CODMESCREACION",
+    "FECSOLICITUD",
+    "PRODUCTO",
+    "CODMESEVALUACION",
+    "FH_LLEGA_ANALISTA",
+    "FH_FIN_ANALISTA",
+    "MATANALISTA",
+    "ORIGEN_MATANALISTA",
+    "MATSUPERIOR",
+    "MATVENDEDOR",
+    "MATSUPERIOR_VENDEDOR",
+    "PROCESO",
+    "RESULTADOANALISTA",
+    "ESTADOSOLICITUD",
+    "FLGSTATUSRECUPERADA",
+    "FLGPDH",
+    "NBRPRODUCTO",
+    "ETAPA",
+    "TIPACCION",
+    "NBRDIVISA",
+    "MTOSOLICITADO",
+    "MTOAPROBADO",
+    "MTOLINEASUGERIDA",
+    "MTOOFERTADO",
+    "RESPUESTACDA",
+    "NBRDIVISACEM",
+    "MTOCEM",
+    "NBRDIVISACEMANALISTA",
+    "MTOCEMANALISTA",
+    "NBRDIVISAINGRESOVERIFICADO",
+    "MTOINGRESOVERIFICADO",
+    "TASAEFECTIVAANUAL",
+    "FECHORDESEMBOLSO",
+    "SEGMENTO",
+    "DESTIPRENTA",
+    "DESTIPFUENTEBCI",
+    "MTOINGRESOCALCULADOBCI",
+    "NBRDIVISADESEMBOLSO",
+    "MTODESEMBOLSADO",
+    "MOTIVORESULTADOANALISTA",
+    "MOTIVOMALADERIVACION",
+    "SUBMOTIVOMALADERIVACION",
+    "NBRPILOTO",
+    "MTOSUSTENTOINGRESOS",
+    "DESTIPRENTATITULARSUSTENTOINGRESOS",
+    "DESTIPSUSTENTOINGRESOS",
+    "DESTIPEVALUACIONRIESGO",
+    "DESCAMPANIA",
+    "NIVELRIESGOSOLICITUD",
+)
+
+
+CALENDAR_COLUMNS = ("FECHA", "MOTIVO")
+
+
+FX_COLUMNS = (
+    "DESTIPOPERACION",
+    "FECINICIOVIGENCIA",
+    "FECFINVIGENCIA",
+    "TIPOCAMBIO_USD_PEN",
+)
+
+
+REQUEST_COLUMNS = (
+    OutputColumn("CODSOLICITUD", "STRING"),
+    OutputColumn("CODINTERNOCOMPUTACIONAL", "STRING"),
+    OutputColumn("CODCLAVECTA", "STRING"),
+    OutputColumn("DESTIPETAPA", "STRING"),
+    OutputColumn("DESTIPESTADOSOLICITUD", "STRING"),
+    OutputColumn("TIPOPERACION", "STRING"),
+    OutputColumn("DESTIPOPERACION", "STRING"),
+    OutputColumn("CODPRODUCTO", "STRING"),
+    OutputColumn("PRODUCTO", "STRING"),
+    OutputColumn("DESPRODUCTO", "STRING"),
+    OutputColumn("DESCAMPANIA", "STRING"),
+    OutputColumn("DESTIPEVALUACIONRIESGO", "STRING"),
+    OutputColumn("CODMATRICULACOLABORADORANALISTA", "STRING"),
+    OutputColumn("CODMATRICULACOLABORADORVENDEDOR", "STRING"),
+    OutputColumn("NBRAGE", "STRING"),
+    OutputColumn("CODMES", "INT"),
+    OutputColumn("FECSOLICITUD", "DATE"),
+    OutputColumn("FECHORSOLICITUD", "STRING"),
+    OutputColumn("FECHORINICIOEVALUACION", "STRING"),
+    OutputColumn("FECHORFINEVALUACION", "STRING"),
+    OutputColumn("NBRMONEDA", "STRING"),
+    OutputColumn("MTOSOLICITADO", "DECIMAL(30,12)"),
+    OutputColumn("MTOAPROBADO", "DECIMAL(30,12)"),
+    OutputColumn("FECDESEMBOLSO", "DATE"),
+    OutputColumn("NBRUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRAREAUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRSERVUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("DESDEPARTAMENTOVENDEDOR", "STRING"),
+    OutputColumn("CANAL", "STRING"),
+    OutputColumn("DESTIPRENTATITULAR", "STRING"),
+    OutputColumn("SEGMENTO", "STRING"),
+)
+
+
+COLLABORATOR_COLUMNS = (
+    OutputColumn("MATORGANICO", "STRING"),
+    OutputColumn("FECDIA", "DATE"),
+    OutputColumn("NBRUNIDADORGANIZATIVA", "STRING"),
+    OutputColumn("NBRAREAUNIDADORGANIZATIVA", "STRING"),
+    OutputColumn("NBRSERVUNIDADORGANIZATIVA", "STRING"),
+    OutputColumn("DESDEPARTAMENTO", "STRING"),
+    OutputColumn("TIPCLASECONTRATOCOLABORADOR", "STRING"),
+    OutputColumn("CANAL", "STRING"),
+)
+
+
+OUTPUT_COLUMNS = (
+    OutputColumn("CODMES", "INT"),
+    OutputColumn("NUMOPORTUNIDAD", "STRING"),
+    OutputColumn("CENTROATENCION", "STRING"),
+    OutputColumn("CODINTERNOCOMPUTACIONAL", "STRING"),
+    OutputColumn("CODCLAVECTA", "STRING"),
+    OutputColumn("FECSOLICITUD", "DATE"),
+    OutputColumn("FECHORSOLICITUD", "STRING"),
+    OutputColumn("MATANALISTA", "STRING"),
+    OutputColumn("NBRUNIDADORGANIZATIVAANALISTA", "STRING"),
+    OutputColumn("TIPCLASECONTRATOANALISTA", "STRING"),
+    OutputColumn("NBREQUIPOANALISTA", "STRING"),
+    OutputColumn("NBREQUIPOSOLICITUD", "STRING"),
+    OutputColumn("MATVENDEDOR", "STRING"),
+    OutputColumn("CANAL", "STRING"),
+    OutputColumn("NBRAGE", "STRING"),
+    OutputColumn("NBRUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRAREAUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("NBRSERVUNIDADORGANIZATIVAVENDEDOR", "STRING"),
+    OutputColumn("DESDEPARTAMENTOVENDEDOR", "STRING"),
+    OutputColumn("DESTIPOPERACION", "STRING"),
+    OutputColumn("CODPRODUCTO", "STRING"),
+    OutputColumn("PRODUCTO", "STRING"),
+    OutputColumn("DESPRODUCTO", "STRING"),
+    OutputColumn("DESCAMPANIA", "STRING"),
+    OutputColumn("DESTIPEVALUACIONRIESGO", "STRING"),
+    OutputColumn("NIVELRIESGOSOLICITUD", "STRING"),
+    OutputColumn("DESTIPETAPA", "STRING"),
+    OutputColumn("SEGMENTO", "STRING"),
+    OutputColumn("DESTIPRENTATITULAR", "STRING"),
+    OutputColumn("DESTIPRENTASOLICITUD", "STRING"),
+    OutputColumn("FLGPDH", "INT"),
+    OutputColumn("DESTIPFUENTEBCI", "STRING"),
+    OutputColumn("MTOINGRESOCALCULADOBCI", "DECIMAL(30,12)"),
+    OutputColumn("DESTIPRENTATITULARSUSTENTOINGRESOS", "STRING"),
+    OutputColumn("MTOSUSTENTOINGRESOS", "DECIMAL(18,2)"),
+    OutputColumn("DESTIPSUSTENTOINGRESOS", "STRING"),
+    OutputColumn("FECHORINICIOEVALUACION", "STRING"),
+    OutputColumn("FECHORFINEVALUACION", "STRING"),
+    OutputColumn("FECHORDESEMBOLSO", "STRING"),
+    OutputColumn("FECDESEMBOLSO", "DATE"),
+    OutputColumn("RESULTADOANALISTA", "STRING"),
+    OutputColumn("ESTADOSOLICITUD", "STRING"),
+    OutputColumn("FLGSTATUSRECUPERADA", "STRING"),
+    OutputColumn("RESPUESTACDA", "STRING"),
+    OutputColumn("TASAEFECTIVAANUAL", "DECIMAL(30,12)"),
+    OutputColumn("MOTIVORESULTADOANALISTA", "STRING"),
+    OutputColumn("FLGPILOTO", "INT"),
+    OutputColumn("NBRPILOTO", "STRING"),
+    OutputColumn("FLGDENEGADAMALDERIVADA", "INT"),
+    OutputColumn("MOTIVOMALADERIVACION", "STRING"),
+    OutputColumn("SUBMOTIVOMALADERIVACION", "STRING"),
+    OutputColumn("MTODENEGADOMALDERIVADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOMALDERIVADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("NBRDIVISAORIGINAL", "STRING"),
+    OutputColumn("TC_USD_SOL", "DECIMAL(18,6)"),
+    OutputColumn("FECINICIOVIGENCIATC", "DATE"),
+    OutputColumn("FECFINVIGENCIATC", "DATE"),
+    OutputColumn("MTOSOLICITADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOSOLICITADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOAPROBADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOAPROBADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODESEMBOLSADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODESEMBOLSADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOOFERTADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOLINEASUGERIDA", "DECIMAL(18,2)"),
+    OutputColumn("MTOLINEASUGERIDASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEM", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("MTOCEMANALISTASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTOINGRESOVERIFICADO", "DECIMAL(18,2)"),
+    OutputColumn("MTOINGRESOVERIFICADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("FLGAPROBADO", "INT"),
+    OutputColumn("FLGDENEGADO", "INT"),
+    OutputColumn("FLGRENEGOCIADO", "INT"),
+    OutputColumn("FLGDESEMBOLSADO", "INT"),
+    OutputColumn("FLGNODESEMBOLSADO", "INT"),
+    OutputColumn("FLGRECUPERADA", "INT"),
+    OutputColumn("MTOSOLICITADORECUPERADA", "DECIMAL(18,2)"),
+    OutputColumn("MTOSOLICITADORECUPERADASOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADO", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTORENEGOCIADO", "DECIMAL(18,2)"),
+    OutputColumn("MTORENEGOCIADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTONODESEMBOLSADO", "DECIMAL(18,2)"),
+    OutputColumn("MTONODESEMBOLSADOSOL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOTOTAL", "DECIMAL(18,2)"),
+    OutputColumn("MTODENEGADOTOTALSOL", "DECIMAL(18,2)"),
+    OutputColumn("NIVELAUTONOMIA", "STRING"),
+    OutputColumn("TIEMPOATENCIONANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("BRACKETATENCIONANALISTA", "STRING"),
+    OutputColumn("BRACKETATENCIONANALISTA_ORD", "INT"),
+    OutputColumn("TIEMPOATENCIONSOLICITUDANALISTA", "DECIMAL(18,2)"),
+    OutputColumn("BRACKETATENCIONSOLICITUDANALISTA", "STRING"),
+    OutputColumn("BRACKETATENCIONSOLICITUDANALISTA_ORD", "INT"),
+    OutputColumn("HORFINEVALUACION", "INT"),
+    OutputColumn("NUMDIAFINEVALUACION", "INT"),
+    OutputColumn("NUMSEMANAMESFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION", "STRING"),
+    OutputColumn("NBRDIASEMANAFINEVALUACION_ORD", "INT"),
+    OutputColumn("NUMDIA", "INT"),
+    OutputColumn("FLGDIAUTIL", "STRING"),
+    OutputColumn("PESODIAUTIL", "DECIMAL(3,1)"),
+    OutputColumn("ACUMULADOMENSUALDIAUTIL", "DECIMAL(5,1)"),
+)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\transformation.py
+================================================================================
+
+"""Immutable local transformation definitions and explicit validation contracts."""
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+from centra.domain.dataset import DatasetSnapshot, check_digest, digest
+
+
+class TransformationError(ValueError):
+    """Report a local transformation failure without including data or SQL."""
+
+
+SQL_TYPES = {
+    "STRING": "VARCHAR",
+    "BOOLEAN": "BOOLEAN",
+    "TINYINT": "TINYINT",
+    "SMALLINT": "SMALLINT",
+    "INT": "INTEGER",
+    "BIGINT": "BIGINT",
+    "FLOAT": "FLOAT",
+    "DOUBLE": "DOUBLE",
+    "DATE": "DATE",
+    "BINARY": "BLOB",
+    "TIMESTAMP_NTZ": "TIMESTAMP",
+    "TIMESTAMP": "TIMESTAMP WITH TIME ZONE",
+}
+
+
+def identifier(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value) is None:
+        raise TransformationError("Invalid SQL identifier.")
+    return value
+
+
+def names(values: tuple[str, ...]) -> None:
+    if not values or len({identifier(v).casefold() for v in values}) != len(values):
+        raise TransformationError("Missing or duplicate names.")
+
+
+@dataclass(frozen=True, slots=True)
+class OutputColumn:
+    name: str
+    sql_type: str
+
+    def __post_init__(self) -> None:
+        identifier(self.name)
+        self.duckdb_type()
+
+    def duckdb_type(self) -> str:
+        if self.sql_type in SQL_TYPES:
+            return SQL_TYPES[self.sql_type]
+        match = re.fullmatch(r"DECIMAL\((\d{1,2}),(\d{1,2})\)", self.sql_type)
+        if match:
+            precision, scale = map(int, match.groups())
+            if 1 <= precision <= 38 and 0 <= scale <= precision:
+                if self.sql_type == f"DECIMAL({precision},{scale})":
+                    return self.sql_type
+        raise TransformationError("Unsupported output SQL type.")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalSource:
+    """Caller-approved, hash-pinned file immediately inside workspace/inputs."""
+
+    alias: str
+    filename: str
+    sha256: str
+    format: Literal["csv", "parquet"]
+    columns: tuple[str, ...] = ()
+    delimiter: str = ","
+
+    def __post_init__(self) -> None:
+        identifier(self.alias)
+        check_digest(self.sha256)
+        if self.format not in ("csv", "parquet"):
+            raise TransformationError("Unsupported input format.")
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,100}\.[A-Za-z]+", self.filename) is None:
+            raise TransformationError("Invalid local input filename.")
+        stem, extension = self.filename.lower().split(".")
+        if extension != self.format or re.fullmatch(
+            r"con|prn|aux|nul|com[0-9]|lpt[0-9]", stem
+        ):
+            raise TransformationError("Invalid local input filename.")
+        if self.format == "csv":
+            names(self.columns)
+            if self.delimiter not in (",", ";", "\t", "|"):
+                raise TransformationError("Unsupported CSV delimiter.")
+        elif self.columns or self.delimiter != ",":
+            raise TransformationError("CSV options are not valid for Parquet.")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotSource:
+    alias: str
+    snapshot: DatasetSnapshot
+
+    def __post_init__(self) -> None:
+        identifier(self.alias)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationRules:
+    min_rows: int = 0
+    max_rows: int = 100_000
+    not_null: tuple[str, ...] = ()
+    unique: tuple[tuple[str, ...], ...] = ()
+    require_true: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.min_rows) is not int
+            or type(self.max_rows) is not int
+            or not 0 <= self.min_rows <= self.max_rows <= 1_000_000
+        ):
+            raise TransformationError("Invalid output row bounds.")
+        for group in self.unique:
+            names(group)
+        for name in (*self.not_null, *self.require_true):
+            identifier(name)
+
+
+@dataclass(frozen=True, slots=True)
+class TransformationPlan:
+    """Reviewed SELECT, approved inputs, expected output and mandatory controls."""
+
+    statement: str = field(repr=False)
+    sources: tuple[LocalSource | SnapshotSource, ...]
+    columns: tuple[OutputColumn, ...]
+    rules: ValidationRules = ValidationRules()
+    parameters: tuple[str | int | None, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.statement.strip() or len(self.statement) > 100_000:
+            raise TransformationError("Invalid transformation statement size.")
+        if len(self.sources) > 32 or len(self.columns) > 256:
+            raise TransformationError("Transformation schema exceeds limits.")
+        names(tuple(source.alias for source in self.sources))
+        names(tuple(column.name for column in self.columns))
+        columns = {column.name: column.sql_type for column in self.columns}
+        for name in (
+            *self.rules.not_null,
+            *self.rules.require_true,
+            *(name for group in self.rules.unique for name in group),
+        ):
+            if name not in columns:
+                raise TransformationError("Validation column is absent.")
+        for group in self.rules.unique:
+            if any(columns[name] in ("FLOAT", "DOUBLE") for name in group):
+                raise TransformationError(
+                    "Floating point values cannot be unique keys."
+                )
+        for name in self.rules.require_true:
+            if columns[name] != "BOOLEAN":
+                raise TransformationError("Business rule output must be BOOLEAN.")
+
+    @property
+    def fingerprint(self) -> str:
+        payload = json.dumps(asdict(self), sort_keys=True, allow_nan=False)
+        return digest(("centra-transformation-v1:" + payload).encode("utf-8"))
+
+
+================================================================================
+ARCHIVO: src\centra\domain\__init__.py
+================================================================================
+
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\extraction_request.py
+================================================================================
+
+"""Represent SQL extraction requests independently of the provider."""
+
+from dataclasses import dataclass, field
+
+from centra.domain.entities.query_parameter import QueryParameter
+from centra.domain.exceptions import InvalidExtractionRequestError
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionRequest:
+    """Represent an immutable SQL extraction request."""
+
+    statement: str = field(repr=False)
+    parameters: tuple[QueryParameter, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        """Validate the structural invariants of the request."""
+        if not isinstance(self.statement, str) or not self.statement.strip():
+            raise InvalidExtractionRequestError("Statement must be non-blank text.")
+
+        if not isinstance(self.parameters, tuple):
+            raise InvalidExtractionRequestError(
+                "Parameters must be provided as a tuple."
+            )
+
+        names: set[str] = set()
+
+        for parameter in self.parameters:
+            if not isinstance(parameter, QueryParameter):
+                raise InvalidExtractionRequestError(
+                    "Each parameter must be a QueryParameter."
+                )
+
+            if parameter.name in names:
+                raise InvalidExtractionRequestError(
+                    "Duplicate parameter names are not allowed."
+                )
+
+            names.add(parameter.name)
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\extraction_result.py
+================================================================================
+
+"""Represent metadata for a complete, validated extraction."""
+
+from dataclasses import dataclass
+from math import inf
+
+from centra.domain.exceptions import InvalidExtractionResultError
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult:
+    """Describe a validated delivery without retaining the extracted data."""
+
+    expected_rows: int
+    received_rows: int
+    expected_chunks: int
+    received_chunks: int
+    downloaded_bytes: int
+    retry_count: int
+    elapsed_seconds: float
+    truncated: bool
+
+    def __post_init__(self) -> None:
+        """Reject inconsistent or incomplete recovery metadata."""
+        counts = (
+            self.expected_rows,
+            self.received_rows,
+            self.expected_chunks,
+            self.received_chunks,
+            self.downloaded_bytes,
+            self.retry_count,
+        )
+
+        for count in counts:
+            if type(count) is not int or count < 0:
+                raise InvalidExtractionResultError(
+                    "Counts must be non-negative integers."
+                )
+
+        if (
+            isinstance(self.elapsed_seconds, bool)
+            or not isinstance(self.elapsed_seconds, (int, float))
+            or not 0 <= self.elapsed_seconds < inf
+        ):
+            raise InvalidExtractionResultError(
+                "Elapsed time must be a finite non-negative number."
+            )
+
+        if not isinstance(self.truncated, bool):
+            raise InvalidExtractionResultError("Truncation flag must be boolean.")
+
+        if self.truncated:
+            raise InvalidExtractionResultError("Truncated results are not allowed.")
+
+        if self.expected_rows != self.received_rows:
+            raise InvalidExtractionResultError("Row counts do not match.")
+
+        if self.expected_chunks != self.received_chunks:
+            raise InvalidExtractionResultError("Chunk counts do not match.")
+
+        if self.received_rows > 0 and self.received_chunks == 0:
+            raise InvalidExtractionResultError("Rows require at least one chunk.")
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\query_parameter.py
+================================================================================
+
+"""Represent named SQL query parameters independently of the provider."""
+
+import re
+from dataclasses import dataclass, field
+
+from centra.domain.exceptions import InvalidQueryParameterError
+
+
+@dataclass(frozen=True, slots=True)
+class QueryParameter:
+    """Represent a named SQL parameter without exposing its contents in repr."""
+
+    name: str = field(repr=False)
+    value: str | None = field(repr=False)
+    sql_type: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        """Validate structural invariants without converting parameter values."""
+        if (
+            not isinstance(self.name, str)
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.name) is None
+        ):
+            raise InvalidQueryParameterError("Parameter name is invalid.")
+
+        if self.value is not None and not isinstance(self.value, str):
+            raise InvalidQueryParameterError("Parameter value must be text or None.")
+
+        if self.sql_type is not None and (
+            not isinstance(self.sql_type, str) or not self.sql_type.strip()
+        ):
+            raise InvalidQueryParameterError("SQL type must be non-blank text or None.")
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\run.py
+================================================================================
+
+"""Domain entity representing an initiative execution."""
+
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from centra.domain.entities.run_snapshot import RunSnapshot
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.exceptions import (
+    DomainError,
+    InvalidRunTransitionError,
+)
+
+
+class Run:
+    """Represent an individual execution of a CENTRA initiative."""
+
+    def __init__(self, initiative_name: str) -> None:
+        """Initialize a new pending initiative run."""
+        normalized_name = initiative_name.strip()
+
+        if not normalized_name:
+            raise DomainError("Initiative name must not be empty.")
+
+        self._run_id: UUID = uuid4()
+        self._initiative_name: str = normalized_name
+        self._status: RunStatus = RunStatus.PENDING
+        self._created_at: datetime = datetime.now(UTC)
+        self._started_at: datetime | None = None
+        self._finished_at: datetime | None = None
+
+    @property
+    def run_id(self) -> UUID:
+        """Return the unique identifier of the run."""
+        return self._run_id
+
+    @property
+    def initiative_name(self) -> str:
+        """Return the initiative name."""
+        return self._initiative_name
+
+    @property
+    def status(self) -> RunStatus:
+        """Return the current execution status."""
+        return self._status
+
+    @property
+    def created_at(self) -> datetime:
+        """Return the creation timestamp in UTC."""
+        return self._created_at
+
+    @property
+    def started_at(self) -> datetime | None:
+        """Return the execution start timestamp, if available."""
+        return self._started_at
+
+    @property
+    def finished_at(self) -> datetime | None:
+        """Return the execution finish timestamp, if available."""
+        return self._finished_at
+
+    def snapshot(self) -> RunSnapshot:
+        """Capture the current validated execution state."""
+        return RunSnapshot(
+            self.run_id,
+            self.initiative_name,
+            self.status,
+            self.created_at,
+            self.started_at,
+            self.finished_at,
+        )
+
+    @classmethod
+    def restore(cls, snapshot: RunSnapshot) -> "Run":
+        """Restore a validated snapshot without generating a new identity."""
+        run = cls.__new__(cls)
+        run._run_id = snapshot.run_id
+        run._initiative_name = snapshot.initiative_name
+        run._status = snapshot.status
+        run._created_at = snapshot.created_at
+        run._started_at = snapshot.started_at
+        run._finished_at = snapshot.finished_at
+        return run
+
+    def start(self) -> None:
+        """Start a pending run."""
+        self._transition_to(RunStatus.RUNNING)
+
+    def complete(self) -> None:
+        """Mark a running execution as completed."""
+        self._transition_to(RunStatus.COMPLETED)
+
+    def fail(self) -> None:
+        """Mark a running execution as failed."""
+        self._transition_to(RunStatus.FAILED)
+
+    def cancel(self) -> None:
+        """Cancel a pending or running execution."""
+        self._transition_to(RunStatus.CANCELLED)
+
+    def skip(self) -> None:
+        """Skip a pending execution."""
+        self._transition_to(RunStatus.SKIPPED)
+
+    def _transition_to(self, target: RunStatus) -> None:
+        """Apply a valid status transition and update timestamps."""
+        if not self._status.can_transition_to(target):
+            raise InvalidRunTransitionError(
+                f"Cannot transition from {self._status} to {target}."
+            )
+
+        timestamp = max(
+            datetime.now(UTC),
+            self._started_at or self._created_at,
+        )
+
+        if target is RunStatus.RUNNING:
+            self._started_at = timestamp
+        else:
+            self._finished_at = timestamp
+
+        self._status = target
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\run_snapshot.py
+================================================================================
+
+"""Represent a validated, immutable execution state."""
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from uuid import UUID
+
+from centra.domain.enums.run_status import RunStatus
+from centra.domain.exceptions import DomainError, InvalidRunTransitionError
+
+
+def _validate_timestamp(value: datetime) -> None:
+    if not isinstance(value, datetime) or value.tzinfo is not UTC:
+        raise DomainError("Run timestamps must be UTC datetimes.")
+
+
+@dataclass(frozen=True, slots=True)
+class RunSnapshot:
+    """Capture state without creating a new execution or changing timestamps."""
+
+    run_id: UUID
+    initiative_name: str = field(repr=False)
+    status: RunStatus
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_id, UUID) or self.run_id.version != 4:
+            raise DomainError("Run identity must be a version 4 UUID.")
+        if not isinstance(self.initiative_name, str) or (
+            not self.initiative_name
+            or self.initiative_name != self.initiative_name.strip()
+        ):
+            raise DomainError("Invalid initiative name in run snapshot.")
+        if not isinstance(self.status, RunStatus):
+            raise DomainError("Invalid run status.")
+        _validate_timestamp(self.created_at)
+        if self.started_at is not None:
+            _validate_timestamp(self.started_at)
+            if self.started_at < self.created_at:
+                raise DomainError("Run start precedes creation.")
+        if self.finished_at is not None:
+            _validate_timestamp(self.finished_at)
+            if self.finished_at < (self.started_at or self.created_at):
+                raise DomainError("Run finish precedes its previous timestamp.")
+        previous = RunStatus.PENDING if self.started_at is None else RunStatus.RUNNING
+        if self.finished_at is None:
+            if self.status is not previous:
+                raise DomainError("Non-terminal run timestamps are inconsistent.")
+        elif not previous.can_transition_to(self.status) or not self.status.is_terminal:
+            raise DomainError("Terminal run timestamps are inconsistent.")
+
+    def validate_successor(self, successor: "RunSnapshot") -> None:
+        """Check that an update is one legal transition of the same execution."""
+        if (self.run_id, self.initiative_name, self.created_at) != (
+            successor.run_id,
+            successor.initiative_name,
+            successor.created_at,
+        ):
+            raise DomainError("Run identity and creation metadata are immutable.")
+        if not self.status.can_transition_to(successor.status):
+            raise InvalidRunTransitionError("Invalid persisted run transition.")
+        if (
+            successor.status is not RunStatus.RUNNING
+            and successor.started_at != self.started_at
+        ):
+            raise DomainError("Persisted run start timestamp cannot be changed.")
+
+
+================================================================================
+ARCHIVO: src\centra\domain\entities\__init__.py
+================================================================================
+
+"""Domain entities for CENTRA."""
+
+
+================================================================================
+ARCHIVO: src\centra\domain\enums\run_status.py
+================================================================================
+
+"""Execution statuses and transition rules for CENTRA."""
+
+from enum import StrEnum
+
+
+class RunStatus(StrEnum):
+    """Represent the lifecycle status of an initiative run."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    SKIPPED = "SKIPPED"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Return whether the status represents a finished run."""
+        return self in (
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+            RunStatus.SKIPPED,
+        )
+
+    def can_transition_to(self, target: "RunStatus") -> bool:
+        """Return whether a transition to the target status is allowed."""
+        if self == RunStatus.PENDING:
+            return target in (
+                RunStatus.RUNNING,
+                RunStatus.CANCELLED,
+                RunStatus.SKIPPED,
+            )
+
+        if self == RunStatus.RUNNING:
+            return target in (
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+            )
+
+        return False
+
+
+================================================================================
+ARCHIVO: src\centra\domain\enums\__init__.py
+================================================================================
+
+"""Domain enumerations for CENTRA."""
